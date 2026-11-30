@@ -253,7 +253,10 @@ class PaymentProcessor
             $failed[] = 'transaction-type';
         }
 
+        // A transaction loaded for the customer return or the callback may have no amount:
+        // then the plugin checks the paid amount against the sale it stored for the order
         if (strlen($field('amount')) > 0
+            && is_numeric($payment->getAmount()) && (float) $payment->getAmount() > 0
             && (   !is_numeric($field('amount'))
                 || round((float) $field('amount') * 100) != round((float) $payment->getAmount() * 100)))
         {

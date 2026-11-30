@@ -197,8 +197,8 @@ class WCIntegration                 implements IntegrationInterface
      */
     protected function defineRequestOrderId()
     {
-        $paynet_id                  = isset($_REQUEST['orderid']) && is_scalar($_REQUEST['orderid']) ? (string) $_REQUEST['orderid'] : '';
-        $order_id                   = isset($_REQUEST['client_orderid']) && is_scalar($_REQUEST['client_orderid']) ? (string) $_REQUEST['client_orderid'] : '';
+        $paynet_id                  = isset(self::requestData()['orderid']) && is_scalar(self::requestData()['orderid']) ? (string) self::requestData()['orderid'] : '';
+        $order_id                   = isset(self::requestData()['client_orderid']) && is_scalar(self::requestData()['client_orderid']) ? (string) self::requestData()['client_orderid'] : '';
 
         if($paynet_id !== '')
         {
@@ -452,9 +452,13 @@ class WCIntegration                 implements IntegrationInterface
     public function startRefund($order_id, $amount = null, $reason = '')
     {
         // 1. Find sale transaction with status approved
-        $sale_transaction           = $this->findTransactionByOrderId($order_id, ['status' => Transaction::STATUS_APPROVED]);
+        // Only an approved sale of the order with the gateway id: not a reversal or another operation
+        $sale_transaction           = $this->findTransactionByOrderId($order_id, [
+            'status'                => Transaction::STATUS_APPROVED,
+            'transaction_type'      => Transaction::SALE,
+        ]);
         
-        if($sale_transaction === null)
+        if($sale_transaction === null || !$sale_transaction->getPayment() || (string) $sale_transaction->getPayment()->getPaynetId() === '' || (string) $sale_transaction->getPayment()->getPaynetId() === '0')
         {
             throw new PaynetException('I can not find a approved payment transaction to make a refund');
         }
@@ -766,10 +770,10 @@ class WCIntegration                 implements IntegrationInterface
             'ip_address'            => $order->get_customer_ip_address(),
             'birthday'              => $order->get_user()->user_birthday ?? '',
             // additional data
-            'customer_accept_language' => $_REQUEST['customer_accept_language'] ?? '',
+            'customer_accept_language' => self::requestData()['customer_accept_language'] ?? '',
             'customer_user_agent'      => $order->get_customer_user_agent(),
-            'customer_localtime'       => $_REQUEST['customer_localtime'] ?? '',
-            'customer_screen_size'     => $_REQUEST['customer_screen_size'] ?? ''
+            'customer_localtime'       => self::requestData()['customer_localtime'] ?? '',
+            'customer_screen_size'     => self::requestData()['customer_screen_size'] ?? ''
         ];
     
         //$order->get_customer_user_agent();
@@ -891,8 +895,10 @@ class WCIntegration                 implements IntegrationInterface
             $filters                = ['state' => [Transaction::STATE_NEW, Transaction::STATE_PROCESSING]];
         }
         
+        // The newest matching transaction of the order
         $query                      = "SELECT * FROM {$this->table} WHERE order_id = '{$orderId}' AND "
-                                    .$this->filtersToSql($filters);
+                                    .$this->filtersToSql($filters)
+                                    ." ORDER BY transaction_id DESC";
         
         $result                     = $wpdb->get_row($query, ARRAY_A);
         
@@ -1133,12 +1139,37 @@ class WCIntegration                 implements IntegrationInterface
     
     public function debug($message)
     {
-        return $this->logger->debug($message);
+        return $this->logger->debug(self::maskLogText($message));
     }
     
     public function error($message)
     {
-        return $this->logger->error($message);
+        return $this->logger->error(self::maskLogText($message));
+    }
+
+    /**
+     * Log text without card data: quoted field values and long digit runs are masked.
+     *
+     * @param mixed $message
+     * @return string
+     */
+    /**
+     * Request parameters of the URL and the form: cookies are not request data.
+     *
+     * @return array
+     */
+    public static function requestData()
+    {
+        return array_merge($_GET, $_POST);
+    }
+
+    public static function maskLogText($message)
+    {
+        $text = is_scalar($message) ? (string) $message : '';
+        $text = preg_replace("/Value '[^']*'/", "Value '***'", $text);
+        $text = preg_replace('/(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/', '***', $text);
+
+        return $text;
     }
     
     /**
@@ -1163,12 +1194,13 @@ class WCIntegration                 implements IntegrationInterface
         
         foreach ($properties as $property)
         {
-            if(empty($_REQUEST[$property]))
+            // Card data comes only with the checkout form (POST), never from the URL or cookies
+            if(empty($_POST[$property]) || !is_scalar($_POST[$property]))
             {
                 throw new \Exception('Error: '.$property.' is undefined');
             }
             
-            $data[$property]        = trim($_REQUEST[$property]);
+            $data[$property]        = trim((string) $_POST[$property]);
         }
         
         if(strlen($data['expire_year']) === 4)

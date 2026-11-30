@@ -109,12 +109,14 @@ class PaymentStrategy
     
     public function getPaymentParameter()
     {
-        if(empty($_REQUEST[self::PAYNET_PARAMETER]))
+        $request                    = \PaynetEasy\WoocommerceGateway\WCIntegration::requestData();
+
+        if(empty($request[self::PAYNET_PARAMETER]) || !is_scalar($request[self::PAYNET_PARAMETER]))
         {
             return null;
         }
         
-        return $_REQUEST[self::PAYNET_PARAMETER];
+        return (string) $request[self::PAYNET_PARAMETER];
     }
     
     /**
@@ -196,12 +198,12 @@ class PaymentStrategy
         {
             case self::ACTION_REDIRECT:
             {
-                $this->callback     = new CallbackResponse($_REQUEST);
+                $this->callback     = new CallbackResponse(\PaynetEasy\WoocommerceGateway\WCIntegration::requestData());
                 break;
             }
             case self::ACTION_CALLBACK:
             {
-                $this->callback     = new CallbackResponse($_REQUEST);
+                $this->callback     = new CallbackResponse(\PaynetEasy\WoocommerceGateway\WCIntegration::requestData());
                 break;
             }
         }
@@ -666,7 +668,8 @@ class PaymentStrategy
     
     protected function handleException(\Exception $exception)
     {
-        $this->integration->error('Exception: '.$exception->getMessage()."\n".$exception->getTraceAsString());
+        // The message only: a trace may carry call arguments, card data among them
+        $this->integration->error('Exception: '.get_class($exception).': '.$exception->getMessage().' at '.basename($exception->getFile()).':'.$exception->getLine());
 
         // A failed callback or redirect (bad data, unknown transaction, gateway
         // error) says nothing about the payment: leave the transaction and order as they are.

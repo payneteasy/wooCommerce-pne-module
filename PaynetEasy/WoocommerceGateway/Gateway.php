@@ -136,7 +136,7 @@ class Gateway                       extends     \WC_Payment_Gateway
     {
         try
         {
-            $errors                 = $this->wc_integration->validateData($_REQUEST);
+            $errors                 = $this->wc_integration->validateData($_POST);
             
             if(empty($errors))
             {

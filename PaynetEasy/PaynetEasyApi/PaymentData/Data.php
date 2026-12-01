@@ -5,6 +5,7 @@ namespace PaynetEasy\PaynetEasyApi\PaymentData;
 use PaynetEasy\PaynetEasyApi\Util\MyString;
 use PaynetEasy\PaynetEasyApi\Util\PropertyAccessor;
 
+use PaynetEasy\PaynetEasyApi\Util\Serialization;
 use Serializable;
 use RuntimeException;
 
@@ -76,10 +77,16 @@ class Data implements Serializable
      */
     public function unserialize($serialized)
     {
-        $objectData = unserialize($serialized);
+        $objectData = Serialization::unserialize($serialized);
 
-        foreach ($objectData as $propertyName => $propertyValue)
+        foreach ((array) $objectData as $propertyName => $propertyValue)
         {
+            // Only the properties of this class are restored
+            if (!is_string($propertyName) || !property_exists($this, $propertyName))
+            {
+                continue;
+            }
+
             $this->{$propertyName} = $propertyValue;
         }
     }

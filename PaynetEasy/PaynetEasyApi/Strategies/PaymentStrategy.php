@@ -67,6 +67,28 @@ class PaymentStrategy
      * @var IntegrationInterface
      */
     protected $integration;
+
+    /**
+     * TRUE only for the gateway callback and the customer return entry points:
+     * other pages ignore the callback and redirect actions of the request
+     *
+     * @var bool
+     */
+    protected $gatewayActions = false;
+
+    /**
+     * TRUE while the status of a started transaction is asked
+     *
+     * @var bool
+     */
+    protected $statusQuery = false;
+
+    /**
+     * The last gateway answer seen by the payment processor
+     *
+     * @var Response|null
+     */
+    protected $lastResponse;
     
     public function __construct(?IntegrationInterface $integration = null)
     {
@@ -102,6 +124,20 @@ class PaymentStrategy
         return $this->transaction;
     }
     
+    /**
+     * Allows the callback and redirect actions of the request: only the gateway
+     * callback and the customer return entry points call it.
+     *
+     * @param bool $allow
+     *
+     * @return $this
+     */
+    public function acceptGatewayActions($allow = true)
+    {
+        $this->gatewayActions       = (bool) $allow;
+        return $this;
+    }
+
     public function getPaymentUrlParameter($action)
     {
         return [self::PAYNET_PARAMETER => $action];
@@ -144,6 +180,9 @@ class PaymentStrategy
      */
     public function execute()
     {
+        $this->statusQuery          = false;
+        $this->lastResponse         = null;
+
         try
         {
             $this->detectPaynetCallback();
@@ -171,6 +210,13 @@ class PaymentStrategy
             // and its status is asked again later.
             if($this->isResultUnknown($exception))
             {
+                // The library may have marked the transaction as failed while
+                // checking the answer: it stays as it was before the request
+                if($this->statusQuery)
+                {
+                    $this->transaction->setStatus(Transaction::STATUS_PROCESSING);
+                }
+
                 $this->integration->error
                 (
                     $this->orderId.": No answer from the gateway for transaction {$this->transaction->getTransactionId()}"
@@ -193,6 +239,15 @@ class PaymentStrategy
     protected function detectPaynetCallback()
     {
         $this->action               = $this->getPaymentParameter();
+        $this->callback             = null;
+
+        // A callback or redirect sent to another page (checkout, progress page,
+        // refund) is not a gateway notification: it is ignored there
+        if(!$this->gatewayActions
+           && in_array($this->action, [self::ACTION_CALLBACK, self::ACTION_REDIRECT], true))
+        {
+            $this->action           = null;
+        }
         
         switch($this->action)
         {
@@ -383,6 +438,7 @@ class PaymentStrategy
         elseif ($this->transaction->isProcessing())
         {
             $this->integration->debug($this->orderId.": Update status for transaction {$this->transaction->getTransactionId()}");
+            $this->statusQuery  = true;
             $this->response     = $paymentProcessor->executeQuery('status', $this->transaction);
         }
         elseif ($this->transaction->isReversal())
@@ -452,6 +508,20 @@ class PaymentStrategy
      */
     protected function isResultUnknown(\Exception $exception)
     {
+        // A status request of a started payment or refund that failed for any reason
+        // other than a gateway answer with the status "error" says nothing about the result
+        if($this->statusQuery
+           && !in_array($this->action, [self::ACTION_CALLBACK, self::ACTION_REDIRECT], true)
+           && $this->transaction !== null
+           && $this->transaction->getTransactionId() !== null
+           && $this->transaction->getPayment() !== null
+           && !empty($this->transaction->getPayment()->getPaynetId())
+           && !($this->lastResponse instanceof Response && $this->lastResponse->getStatus() === 'error'
+                && !$exception instanceof ValidationException))
+        {
+            return true;
+        }
+
         if(!$exception instanceof RequestException
            || in_array($this->action, [self::ACTION_CALLBACK, self::ACTION_REDIRECT], true)
            || $this->transaction === null
@@ -693,6 +763,12 @@ class PaymentStrategy
     protected function createPaymentProcessor()
     {
         $payment_processor          = new PaymentProcessor();
+
+        // Keeps the gateway answer: an exception does not carry it
+        $payment_processor->setHandler(PaymentProcessor::HANDLER_SAVE_CHANGES, function($transaction, $response = null)
+        {
+            $this->lastResponse     = $response;
+        });
         
         return $payment_processor;
     }

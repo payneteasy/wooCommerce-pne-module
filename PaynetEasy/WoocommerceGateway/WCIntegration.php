@@ -266,6 +266,7 @@ class WCIntegration                 implements IntegrationInterface
     public function processCallback()
     {
         $this->notice('Detect callback link using');
+        $this->payment_strategy->acceptGatewayActions();
         
         try
         {
@@ -358,6 +359,7 @@ class WCIntegration                 implements IntegrationInterface
     public function processRedirect()
     {
         $this->notice('Detect redirect link using');
+        $this->payment_strategy->acceptGatewayActions();
 
         // Not obtained in time: the exception goes to the caller, the result is not known from this request
         $lock                       = $this->lockOrder($this->defineRequestOrderId());

@@ -343,8 +343,10 @@ class PaymentStrategy
 
             // The gateway reports a reversal or chargeback of this sale. Nothing from
             // the callback is used: the gateway is asked what happened to the sale.
+            // Only a notification signed by the gateway for this order makes the shop ask
             if($this->action === self::ACTION_CALLBACK
-               && $this->callback instanceof CallbackResponse && $this->callback->isReversal())
+               && $this->callback instanceof CallbackResponse && $this->callback->isReversal()
+               && $this->isSignedReturn())
             {
                 $this->recordReversalFromGateway($paymentProcessor);
             }

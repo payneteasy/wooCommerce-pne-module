@@ -101,6 +101,13 @@ class PaymentProcessor
     protected $confirmApprovedCallback = true;
 
     /**
+     * The gateway status answer that confirmed the last approved callback
+     *
+     * @var Response|null
+     */
+    protected $confirmedStatus;
+
+    /**
      * @see PaymentProcessor::setHandlers()
      *
      * @param       array       $handlers         Handlers callbacks
@@ -184,6 +191,16 @@ class PaymentProcessor
         $this->handleQueryResult($paymentTransaction, $callbackResponse);
 
         return $callbackResponse;
+    }
+
+    /**
+     * The gateway status answer that confirmed the last approved callback
+     *
+     * @return      Response|null
+     */
+    public function getConfirmedStatus()
+    {
+        return $this->confirmedStatus;
     }
 
     /**
@@ -273,6 +290,8 @@ class PaymentProcessor
             $paymentTransaction->setStatus(PaymentTransaction::STATUS_PROCESSING);
             throw new ValidationException('Payment status was not confirmed by the gateway: ' . implode(', ', $failed));
         }
+
+        $this->confirmedStatus = $response;
     }
 
     /**

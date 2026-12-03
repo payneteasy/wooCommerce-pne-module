@@ -225,6 +225,23 @@ class PaymentStrategy
                 return;
             }
 
+            // A direct sale without an answer may have been charged: the attempt is
+            // kept as processing, so no second sale is sent for the order
+            if($this->isSaleWithoutAnswer($exception))
+            {
+                $this->transaction->setStatus(Transaction::STATUS_PROCESSING);
+                $this->transaction->setState(Transaction::STATE_PROCESSING);
+                $this->transaction->setErrors($exception);
+                $this->integration->saveTransaction($this->transaction);
+                $this->integration->error
+                (
+                    $this->orderId.": No answer from the gateway for the sale of transaction {$this->transaction->getTransactionId()}"
+                    .', it waits for the callback: '.$exception->getMessage()
+                );
+                $this->integration->onUnknownResult($this->transaction);
+                return;
+            }
+
             $this->handleException($exception);
             // remove components
             $this->response         = null;
@@ -289,16 +306,10 @@ class PaymentStrategy
     
             $this->transaction      = $this->integration->findTransactionByPaynetId($paynetId);
             
+            // A reversal is recorded only for a payment known to the shop
             if($this->transaction === null)
             {
-                // create new transaction for reversal
-                $this->transaction  = $this->integration->newTransaction($orderId);
-                $this->transaction->setTransactionType($this->callback->getType());
-                $this->transaction->setOperation($this->callback->getType());
-                $this->transaction->setResponse($this->callback);
-                
-                // Transaction done
-                $this->transaction->setState(Transaction::STATE_DONE);
+                throw new TransactionNotFoundByPaynetId($paynetId);
             }
             
             return;
@@ -321,6 +332,11 @@ class PaymentStrategy
             
             $this->transaction      = $this->integration->findTransactionByPaynetId($paynetId);
             
+            if($this->transaction === null && $this->action === self::ACTION_CALLBACK)
+            {
+                $this->transaction  = $this->findSaleWithoutAnswer($paynetId);
+            }
+            
             if($this->transaction === null)
             {
                 throw new TransactionNotFoundByPaynetId($paynetId);
@@ -329,10 +345,13 @@ class PaymentStrategy
             return;
         }
         
-        // restore transaction by order
+        // restore transaction by order: the open sale of the order is used again
         if($this->orderId !== null)
         {
-            $this->transaction      = $this->integration->findTransactionByOrderId($this->orderId);
+            $this->transaction      = $this->integration->findTransactionByOrderId($this->orderId, [
+                'transaction_type'  => Transaction::SALE,
+                'state'             => [Transaction::STATE_NEW, Transaction::STATE_PROCESSING],
+            ]);
     
             if($this->transaction !== null)
             {
@@ -343,6 +362,77 @@ class PaymentStrategy
         $this->transaction          = $this->integration->newTransaction($this->orderId);
     }
     
+    /**
+     * The direct sale of the callback order that got no answer from the gateway.
+     * The paynet id of a callback signed by the gateway is attached to it only
+     * when the gateway status answer names the same order and paynet id.
+     *
+     * @param string $paynetId
+     *
+     * @return Transaction|null
+     */
+    protected function findSaleWithoutAnswer($paynetId)
+    {
+        $orderId                    = trim((string) $this->callback->getPaymentClientId());
+        $paynetId                   = trim((string) $paynetId);
+
+        if($orderId === '' || !preg_match('/^[1-9][0-9]{0,18}$/', $paynetId))
+        {
+            return null;
+        }
+
+        $transaction                = $this->integration->findTransactionByOrderId($orderId, [
+            'transaction_type'      => Transaction::SALE,
+            'state'                 => Transaction::STATE_PROCESSING,
+        ]);
+
+        if($transaction === null
+           || (string) $transaction->getOrderId() !== $orderId
+           || ($transaction->getPayment() !== null && !empty($transaction->getPayment()->getPaynetId())))
+        {
+            return null;
+        }
+
+        $this->transaction          = $transaction;
+        $signed                     = $this->isSignedReturn();
+        $this->transaction          = null;
+
+        if(!$signed)
+        {
+            return null;
+        }
+
+        try
+        {
+            $probe                  = $this->integration->newTransaction($orderId, false);
+            $probe->setPayment(new Payment(['client_id' => $orderId, 'paynet_id' => $paynetId]));
+
+            $response               = $this->createPaymentProcessor()->executeQuery('status', $probe);
+        }
+        catch (\Exception $exception)
+        {
+            $this->integration->error($orderId.': The paynet id of the callback is not confirmed by the gateway: '.$exception->getMessage());
+            return null;
+        }
+
+        $field                      = function ($name) use ($response)
+        {
+            return $response !== null && isset($response[$name]) && is_scalar($response[$name]) ? trim((string) $response[$name]) : '';
+        };
+
+        if($field('merchant-order-id') !== $orderId || $field('paynet-order-id') !== $paynetId)
+        {
+            $this->integration->error($orderId.': The paynet id of the callback is not confirmed by the gateway');
+            return null;
+        }
+
+        $transaction->setPayment(new Payment(['client_id' => $orderId, 'paynet_id' => $paynetId]));
+        $this->integration->saveTransaction($transaction);
+        $this->integration->debug($orderId.": Paynet id {$paynetId} attached to transaction {$transaction->getTransactionId()}");
+
+        return $transaction;
+    }
+
     /**
      * @return Transaction
      *
@@ -435,6 +525,12 @@ class PaymentStrategy
                 $this->transaction->stop();
             }
         }
+        elseif ($this->transaction->isProcessing()
+                && ($this->transaction->getPayment() === null || empty($this->transaction->getPayment()->getPaynetId())))
+        {
+            // A sale without an answer has no paynet id to ask about: it waits for the callback
+            $this->integration->debug($this->orderId.": Transaction {$this->transaction->getTransactionId()} waits for the callback");
+        }
         elseif ($this->transaction->isProcessing())
         {
             $this->integration->debug($this->orderId.": Update status for transaction {$this->transaction->getTransactionId()}");
@@ -475,9 +571,17 @@ class PaymentStrategy
     {
         try
         {
-            return $isCustomerReturn
+            $response               = $isCustomerReturn
                 ? $paymentProcessor->processCustomerReturn($this->callback, $this->transaction)
                 : $paymentProcessor->processPaynetEasyCallback($this->callback, $this->transaction);
+
+            // Payment details are taken from the status answer of the gateway only
+            if($paymentProcessor->getConfirmedStatus() !== null)
+            {
+                $this->transaction->setStatusResponse($paymentProcessor->getConfirmedStatus());
+            }
+
+            return $response;
         }
         catch (\Exception $exception)
         {
@@ -534,6 +638,36 @@ class PaymentStrategy
         }
 
         return !empty($this->transaction->getPayment()->getPaynetId());
+    }
+
+    /**
+     * TRUE if a new direct sale got no answer from the gateway after the request
+     * was sent (timeout, broken connection, server error of the gateway).
+     *
+     * @param \Exception $exception
+     *
+     * @return bool
+     */
+    protected function isSaleWithoutAnswer(\Exception $exception)
+    {
+        if(!$exception instanceof RequestException
+           || $this->statusQuery
+           || in_array($this->action, [self::ACTION_CALLBACK, self::ACTION_REDIRECT], true)
+           || $this->transaction === null
+           || $this->transaction->isReversal()
+           || !$this->transaction->isInlineIntegration()
+           || $this->transaction->getState() !== Transaction::STATE_NEW
+           || empty($this->transaction->getOrderId())
+           || $this->transaction->getPayment() === null
+           || !empty($this->transaction->getPayment()->getPaynetId()))
+        {
+            return false;
+        }
+
+        $code                       = (int) $exception->getCode();
+
+        // cURL: timeout, empty reply, send or receive failure; HTTP: server errors
+        return in_array($code, [28, 52, 55, 56], true) || ($code >= 500 && $code <= 599);
     }
 
     /**
@@ -611,6 +745,8 @@ class PaymentStrategy
                 'state'             => Transaction::STATE_PROCESSING,
             ]);
 
+            $isShopRefund           = $reversal !== null;
+
             if($reversal === null)
             {
                 $reversal           = $this->integration->newTransaction($orderId, false);
@@ -627,6 +763,17 @@ class PaymentStrategy
             }
 
             $type                   = isset($response['transaction-type']) ? strtolower(trim((string) $response['transaction-type'])) : '';
+
+            // A refund of the shop declined by the gateway is undone in the order
+            if($isShopRefund && $response->isDeclined() && in_array($type, $types, true))
+            {
+                $reversal->setResponse($response);
+                $reversal->setState(Transaction::STATE_DONE);
+                $this->integration->saveTransaction($reversal);
+                $this->integration->debug($orderId.": Reversal declined by the gateway {$reversal->getTransactionId()}");
+                $this->integration->onReversalDeclined($reversal);
+                return;
+            }
 
             if(!$response->isApproved() || !in_array($type, $types, true))
             {
@@ -664,6 +811,7 @@ class PaymentStrategy
         {
             $this->transaction->setState(Transaction::STATE_DONE);
             $this->integration->debug($this->orderId.": Reversal has error {$this->transaction->getTransactionId()}");
+            $this->integration->onReversalDeclined($this->transaction);
         }
         elseif($this->transaction->isApproved())
         {

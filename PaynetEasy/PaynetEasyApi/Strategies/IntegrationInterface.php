@@ -31,4 +31,14 @@ interface IntegrationInterface      extends LoggerInterface
     public function onException(\Exception $exception);
     
     public function onReversal(Transaction $transaction);
+
+    /**
+     * A refund whose result was not known is declined by the gateway
+     */
+    public function onReversalDeclined(Transaction $transaction);
+
+    /**
+     * A sale got no answer from the gateway: its result is not known
+     */
+    public function onUnknownResult(Transaction $transaction);
 }

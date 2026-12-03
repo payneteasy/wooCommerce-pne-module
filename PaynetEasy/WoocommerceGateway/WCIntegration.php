@@ -101,7 +101,7 @@ class WCIntegration                 implements IntegrationInterface
     
         foreach ($required as $name => $title)
         {
-            if(empty($data[$name]) || empty(trim($data[$name])))
+            if(empty($data[$name]) || !is_scalar($data[$name]) || trim((string) $data[$name]) === '')
             {
                 /* Translators: %s is field name */
                 $errors[]           = sprintf( __( 'Required "%s" field', 'paynet-easy-gateway'), $title);
@@ -110,12 +110,15 @@ class WCIntegration                 implements IntegrationInterface
     
         foreach($rules as $name => $rule)
         {
-            if(empty($data[$name]))
+            if(empty($data[$name]) || !is_scalar($data[$name]))
             {
                 continue;
             }
-    
-            if(!Validator::validateByRule($data[$name], $rule, false))
+
+            // The card number may be typed with spaces or dashes, the year with 4 digits
+            $value                  = self::normalizeCardField($name, $data[$name]);
+
+            if(!Validator::validateByRule($value, $rule, false))
             {
                 /* Translators: %s is field name */
                 $errors[]           = sprintf( __( 'The "%s" field is not valid', 'paynet-easy-gateway'), $required[$name]);
@@ -123,6 +126,32 @@ class WCIntegration                 implements IntegrationInterface
         }
         
         return $errors;
+    }
+
+    /**
+     * Card field value as it is sent to the gateway
+     *
+     * @param string $name
+     * @param mixed  $value
+     *
+     * @return string
+     */
+    public static function normalizeCardField($name, $value)
+    {
+        $value                      = trim((string) $value);
+
+        if($name === 'credit_card_number')
+        {
+            // Only spaces and dashes between the digits are removed
+            return preg_match('/^[0-9][0-9 \-]*$/', $value) ? str_replace([' ', '-'], '', $value) : $value;
+        }
+
+        if($name === 'expire_year' && preg_match('/^[0-9]{4}$/', $value))
+        {
+            return substr($value, 2, 2);
+        }
+
+        return $value;
     }
 
     /**
@@ -135,8 +164,18 @@ class WCIntegration                 implements IntegrationInterface
     {
         $this->debug($order_id.': Start processing payment');
         
-        $this->payment_strategy->assignOrderId($order_id);
-        $this->payment_strategy->execute();
+        // One payment start of the order at a time: a repeated start reuses the open sale
+        $lock                       = $this->lockOrder($order_id);
+
+        try
+        {
+            $this->payment_strategy->assignOrderId($order_id);
+            $this->payment_strategy->execute();
+        }
+        finally
+        {
+            $this->unlockOrder($lock);
+        }
         
         $transaction                = $this->payment_strategy->getTransaction();
         // save transaction id into session
@@ -266,6 +305,14 @@ class WCIntegration                 implements IntegrationInterface
     public function processCallback()
     {
         $this->notice('Detect callback link using');
+
+        // Only a gateway notification is processed here
+        if($this->payment_strategy->getPaymentParameter() !== PaymentStrategy::ACTION_CALLBACK)
+        {
+            $this->notice('Callback without a valid action');
+            return -3;
+        }
+
         $this->payment_strategy->acceptGatewayActions();
         
         try
@@ -328,6 +375,13 @@ class WCIntegration                 implements IntegrationInterface
         {
             $transaction                = $this->payment_strategy->getTransaction();
             
+            // A notification about a payment unknown to the shop changes nothing
+            if($exception instanceof \PaynetEasy\PaynetEasyApi\Exception\TransactionNotFoundByPaynetId)
+            {
+                $this->notice($exception->getMessage());
+                return -4;
+            }
+
             if($transaction === null || empty($transaction->getOrderId()))
             {
                 $this->error($exception->getMessage());
@@ -359,6 +413,13 @@ class WCIntegration                 implements IntegrationInterface
     public function processRedirect()
     {
         $this->notice('Detect redirect link using');
+
+        // Only a customer return from the gateway is processed here
+        if($this->payment_strategy->getPaymentParameter() !== PaymentStrategy::ACTION_REDIRECT)
+        {
+            throw new \Exception('Redirect without a valid action');
+        }
+
         $this->payment_strategy->acceptGatewayActions();
 
         // Not obtained in time: the exception goes to the caller, the result is not known from this request
@@ -453,6 +514,30 @@ class WCIntegration                 implements IntegrationInterface
      */
     public function startRefund($order_id, $amount = null, $reason = '')
     {
+        // One refund or payment of the order at a time
+        $lock                       = $this->lockOrder($order_id);
+
+        try
+        {
+            return $this->executeRefund($order_id, $amount, $reason);
+        }
+        finally
+        {
+            $this->unlockOrder($lock);
+        }
+    }
+
+    /**
+     * @param   int       $order_id
+     * @param   float     $amount
+     * @param   string    $reason
+     *
+     * @return Transaction
+     *
+     * @throws \Exception
+     */
+    protected function executeRefund($order_id, $amount = null, $reason = '')
+    {
         // 1. Find sale transaction with status approved
         // Only an approved sale of the order with the gateway id: not a reversal or another operation
         $sale_transaction           = $this->findTransactionByOrderId($order_id, [
@@ -507,6 +592,30 @@ class WCIntegration                 implements IntegrationInterface
                 $transaction        = $this->payment_strategy->getTransaction();
             }
         }
+        catch (\Error $error)
+        {
+            $transaction            = $this->payment_strategy->getTransaction();
+            $this->error($order_id.': Refund error: '.$error->getMessage());
+
+            // The gateway did not accept the request: the refund is not recorded
+            if($transaction === null || $transaction->getResponse() === null || $transaction->isDeclined() || $transaction->isError())
+            {
+                throw new \Exception('Refund error', 0, $error);
+            }
+
+            // Accepted by the gateway: the result is asked again later
+            $transaction->setStatus(Transaction::STATUS_PROCESSING);
+            $transaction->setState(Transaction::STATE_PROCESSING);
+
+            try
+            {
+                $this->saveTransaction($transaction);
+            }
+            catch (\Throwable $exception)
+            {
+                $this->error($order_id.': Refund transaction is not saved: '.$exception->getMessage());
+            }
+        }
         finally
         {
             $this->refund_by_shop   = false;
@@ -514,6 +623,17 @@ class WCIntegration                 implements IntegrationInterface
 
         if($transaction !== null && $transaction->isProcessing() && $order)
         {
+            // Kept to undo the WooCommerce refund if the gateway declines it later
+            if($transaction->getTransactionId() !== null)
+            {
+                $order->update_meta_data('_paynet_refund_'.$transaction->getTransactionId(),
+                [
+                    'amount'        => number_format((float) $data['amount'], 2, '.', ''),
+                    'status'        => $order->get_status()
+                ]);
+                $order->save();
+            }
+
             $order->add_order_note
             (
                 __('The refund was accepted by the payment gateway, but its result is not known yet. Check it in the PaynetEasy account before refunding again.', 'paynet-easy-gateway')
@@ -682,8 +802,20 @@ class WCIntegration                 implements IntegrationInterface
             $data['html']           = $response->getHtml();
         }
 
-        // save response from server when done
-        if($response instanceof Response)
+        // save response from server when done: payment details come only from
+        // the gateway answers, data sent through the browser keeps the signed fields
+        $status_response            = $transaction->getStatusResponse();
+
+        if($status_response instanceof Response)
+        {
+            $data['callback_data']  = json_encode($status_response->getArrayCopy(), JSON_PRETTY_PRINT);
+        }
+        elseif($response instanceof CallbackResponse)
+        {
+            $data['callback_data']  = json_encode(array_intersect_key($response->getArrayCopy(),
+                array_flip(['type', 'status', 'orderid', 'merchant_order', 'client_orderid'])), JSON_PRETTY_PRINT);
+        }
+        elseif($response instanceof Response)
         {
             $data['callback_data']  = json_encode($response->getArrayCopy(), JSON_PRETTY_PRINT);
         }
@@ -766,8 +898,8 @@ class WCIntegration                 implements IntegrationInterface
         
         $customer_data              =
         [
-            'first_name'            => $order->get_billing_first_name() ?? $order->get_shipping_first_name(),
-            'last_name'             => $order->get_billing_last_name() ?? $order->get_shipping_last_name(),
+            'first_name'            => self::cutText($order->get_billing_first_name() ?? $order->get_shipping_first_name(), 50),
+            'last_name'             => self::cutText($order->get_billing_last_name() ?? $order->get_shipping_last_name(), 50),
             'email'                 => $order->get_billing_email() ?? $order->get_user()->user_email,
             'ip_address'            => $order->get_customer_ip_address(),
             'birthday'              => $order->get_user()->user_birthday ?? '',
@@ -793,15 +925,17 @@ class WCIntegration                 implements IntegrationInterface
         $billing_address            =
         [
             'country'               => $country,
-            'city'                  => $order->get_billing_city(),
+            'city'                  => self::cutText($order->get_billing_city(), 50),
             'state'                 => RegionFinder::hasStates($country) ? $state : '',
-            'first_line'            => $address,
-            'zip_code'              => $order->get_billing_postcode() ?? $order->get_shipping_postcode()
+            'first_line'            => self::cutText($address, 50),
+            'zip_code'              => self::cutText($order->get_billing_postcode() ?? $order->get_shipping_postcode(), 10)
         ];
     
-        if(!empty($order->get_billing_phone()))
+        $phone                      = self::normalizePhone($order->get_billing_phone());
+
+        if($phone !== '')
         {
-            $billing_address['phone'] = $order->get_billing_phone();
+            $billing_address['phone'] = $phone;
         }
     
         $data                       =
@@ -823,6 +957,37 @@ class WCIntegration                 implements IntegrationInterface
     }
     
     /**
+     * Text cut to the length limit of the gateway field (in characters)
+     *
+     * @param mixed $text
+     * @param int   $length
+     *
+     * @return string
+     */
+    protected static function cutText($text, $length)
+    {
+        $text                       = trim(is_scalar($text) ? (string) $text : '');
+
+        return function_exists('mb_substr') ? trim(mb_substr($text, 0, $length, 'UTF-8')) : trim(substr($text, 0, $length));
+    }
+
+    /**
+     * Phone as digits with an optional leading "+", empty when it does not fit the gateway field
+     *
+     * @param mixed $phone
+     *
+     * @return string
+     */
+    protected static function normalizePhone($phone)
+    {
+        $phone                      = trim(is_scalar($phone) ? (string) $phone : '');
+        $plus                       = strpos($phone, '+') === 0 ? '+' : '';
+        $phone                      = $plus.preg_replace('/[^0-9]/', '', $phone);
+
+        return preg_match('/^\+?[0-9]{5,15}$/', $phone) && strlen($phone) >= 6 && strlen($phone) <= 15 ? $phone : '';
+    }
+
+    /**
      * Find transaction by paynet id
      *
      * @param string $paynetId
@@ -835,9 +1000,16 @@ class WCIntegration                 implements IntegrationInterface
     {
         global $wpdb;
     
-        $paynetId                   = esc_sql($paynetId);
-    
-        $query                      = "SELECT * FROM {$this->table} WHERE paynet_order_id = '{$paynetId}'";
+        // Only a positive integer: never the empty id 0 of a transaction without an answer
+        $paynetId                   = is_scalar($paynetId) ? trim((string) $paynetId) : '';
+
+        if(!preg_match('/^[1-9][0-9]{0,18}$/', $paynetId))
+        {
+            return null;
+        }
+
+        // Compared as an integer literal; the sale comes before its reversals
+        $query                      = "SELECT * FROM {$this->table} WHERE paynet_order_id = {$paynetId} ORDER BY transaction_id ASC";
     
         $result                     = $wpdb->get_row($query, ARRAY_A);
     
@@ -859,12 +1031,12 @@ class WCIntegration                 implements IntegrationInterface
     {
         global $wpdb;
     
-        if(empty($transactionId))
+        $transactionId              = is_scalar($transactionId) ? trim((string) $transactionId) : '';
+
+        if(!preg_match('/^[1-9][0-9]{0,18}$/', $transactionId))
         {
-            throw new \Exception("Transaction id {$transactionId} is not found");
+            throw new \Exception('Transaction id is not found');
         }
-    
-        $transactionId              = (float) $transactionId;
     
         $query                      = "SELECT * FROM {$this->table} WHERE transaction_id = {$transactionId}";
         $result                     = $wpdb->get_row($query, ARRAY_A);
@@ -970,7 +1142,48 @@ class WCIntegration                 implements IntegrationInterface
             . " (transaction_id = $transaction_id, paynet_id = $paynet_id) errors:\n$errors"
         );
         
+        // Only an order that waits for this payment becomes failed: not after a refund
+        // error, not for an older payment attempt, not in another status
+        if(!$this->isWaitingForPayment($order, $transaction))
+        {
+            $order->add_order_note(__('Order status not changed', 'paynet-easy-gateway'));
+            return;
+        }
+
         $order->update_status('failed', __('Payment declined', 'paynet-easy-gateway'));
+    }
+
+    /**
+     * TRUE if the order waits for the payment of this sale transaction
+     *
+     * @param \WC_Order   $order
+     * @param Transaction $transaction
+     *
+     * @return bool
+     */
+    protected function isWaitingForPayment(\WC_Order $order, Transaction $transaction)
+    {
+        if($transaction->isReversal() || !$order->has_status(['pending', 'on-hold']))
+        {
+            return false;
+        }
+
+        // A transaction that has not been saved yet is the current attempt
+        if($transaction->getTransactionId() === null)
+        {
+            return true;
+        }
+
+        try
+        {
+            $last                   = $this->findTransactionByOrderId($order->get_id(), ['transaction_type' => Transaction::SALE]);
+        }
+        catch (\Exception $exception)
+        {
+            return false;
+        }
+
+        return $last === null || (string) $last->getTransactionId() === (string) $transaction->getTransactionId();
     }
     
     public function onApprove(Transaction $transaction)
@@ -997,6 +1210,41 @@ class WCIntegration                 implements IntegrationInterface
 
         $transaction_id             = $transaction->getTransactionId();
         $paynet_id                  = $transaction->getResponse()->getPaymentPaynetId();
+
+        // A cancelled order is not opened again by a late payment
+        if($order->has_status('cancelled'))
+        {
+            $order->add_order_note
+            (
+                __('Payment approved', 'paynet-easy-gateway')
+                . " (paynet id = $paynet_id), "
+                . __('but the order is cancelled: order status not changed, check the payment in the PaynetEasy account', 'paynet-easy-gateway')
+            );
+            return;
+        }
+
+        // The amount and currency approved by the gateway must be those of the order
+        $status_response            = $transaction->getStatusResponse();
+
+        if($status_response !== null)
+        {
+            $paid_amount            = isset($status_response['amount']) && is_scalar($status_response['amount']) ? trim((string) $status_response['amount']) : '';
+            $paid_currency          = isset($status_response['currency']) && is_scalar($status_response['currency']) ? strtoupper(trim((string) $status_response['currency'])) : '';
+
+            if(($paid_amount !== '' && (!is_numeric($paid_amount) || (int) round((float) $paid_amount * 100) !== (int) round((float) $order->get_total() * 100)))
+               || ($paid_currency !== '' && $paid_currency !== strtoupper($order->get_currency())))
+            {
+                $order->add_order_note
+                (
+                    __('Payment approved', 'paynet-easy-gateway')
+                    . " (paynet id = $paynet_id): ".esc_html($paid_amount).' '.esc_html($paid_currency).', '
+                    . __('the paid amount does not match the order total', 'paynet-easy-gateway')
+                    . ' ' . wc_format_decimal($order->get_total(), 2) . ' ' . $order->get_currency()
+                );
+                $order->update_status('on-hold');
+                return;
+            }
+        }
 
         // The order counts as paid only for the amount and currency of the paid sale
         // (the order may have been changed after the payment form was created).
@@ -1049,30 +1297,38 @@ class WCIntegration                 implements IntegrationInterface
             return;
         }
         
+        // The order stays pending until the gateway reports the result
         $action                     = $transaction->getResponse()->getNeededAction();
-    
-        if(empty($action) || $action === Response::NEEDED_STATUS_UPDATE)
+
+        $this->debug($order_id.': Payment processing: '.(empty($action) ? 'wait' : $action));
+    }
+
+    /**
+     * @param Transaction $transaction
+     */
+    public function onUnknownResult(Transaction $transaction)
+    {
+        $order                      = empty($transaction->getOrderId()) ? null : wc_get_order($transaction->getOrderId());
+
+        if(empty($order))
         {
-            /* Translators: It's status for order notes */
-            $order->update_status('on-hold', __('Payment processing', 'paynet-easy-gateway').': wait');
+            return;
         }
-        elseif($action === Response::NEEDED_SHOW_HTML)
-        {
-            $order->update_status('on-hold', __('Payment processing', 'paynet-easy-gateway').': show html');
-        }
-        elseif($action === Response::NEEDED_REDIRECT)
-        {
-            $order->update_status('on-hold', __('Payment processing', 'paynet-easy-gateway').': redirect');
-        }
-        else
-        {
-            $order->update_status('on-hold', __('Payment processing', 'paynet-easy-gateway').': processing');
-        }
+
+        $order->add_order_note
+        (
+            __('No answer from the payment gateway: the payment result is not known yet. Check it in the PaynetEasy account before taking another payment for this order.', 'paynet-easy-gateway')
+            . ' (transaction_id = '.$transaction->getTransactionId().')'
+        );
     }
     
     public function onException(\Exception $exception)
     {
-        wc_add_notice(__('Error during payment processing', 'paynet-easy-gateway'), 'error');
+        // Notices exist only for a customer session (not for REST API or cron)
+        if(function_exists('wc_add_notice') && function_exists('WC') && WC()->session)
+        {
+            wc_add_notice(__('Error during payment processing', 'paynet-easy-gateway'), 'error');
+        }
         
         // Try get order
         $transaction                = $this->payment_strategy->getTransaction();
@@ -1112,14 +1368,27 @@ class WCIntegration                 implements IntegrationInterface
             return;
         }
 
-        // A partial reversal does not refund the whole order.
-        $reversal_amount            = $transaction->getResponse() !== null && isset($transaction->getResponse()['amount']) ? (float) $transaction->getResponse()['amount'] : 0.0;
+        // The refunded total is taken from the status answer of the gateway:
+        // a partial reversal does not refund the whole order
+        $status_response            = $transaction->getStatusResponse();
+        $reversal_amount            = $status_response !== null && isset($status_response['total-reversal-amount']) && is_scalar($status_response['total-reversal-amount'])
+                                    ? trim((string) $status_response['total-reversal-amount']) : '';
 
-        if($reversal_amount > 0 && $reversal_amount + 0.005 < (float) $order->get_total())
+        if(!is_numeric($reversal_amount) || (float) $reversal_amount <= 0)
         {
             $order->add_order_note
             (
-                __('Payment reversal', 'paynet-easy-gateway') . ': ' . wc_format_decimal($reversal_amount)
+                __('Payment reversal', 'paynet-easy-gateway') . ': '
+                . __('the refunded total is not known, order status not changed. Check the payment in the PaynetEasy account.', 'paynet-easy-gateway')
+            );
+            return;
+        }
+
+        if((int) round((float) $reversal_amount * 100) < (int) round((float) $order->get_total() * 100))
+        {
+            $order->add_order_note
+            (
+                __('Payment reversal', 'paynet-easy-gateway') . ': ' . wc_format_decimal($reversal_amount, 2)
             );
             return;
         }
@@ -1134,6 +1403,91 @@ class WCIntegration                 implements IntegrationInterface
         }
     }
     
+    /**
+     * A refund recorded in WooCommerce while its result was not known is declined
+     * by the gateway: the refund is removed from the order.
+     *
+     * @param Transaction $transaction
+     */
+    public function onReversalDeclined(Transaction $transaction)
+    {
+        // A refund request of the shop: WooCommerce does not record a declined refund
+        if($this->refund_by_shop || $transaction->getTransactionId() === null)
+        {
+            return;
+        }
+
+        $order                      = empty($transaction->getOrderId()) ? null : wc_get_order($transaction->getOrderId());
+
+        if(empty($order))
+        {
+            return;
+        }
+
+        $meta_key                   = '_paynet_refund_'.$transaction->getTransactionId();
+        $refund_data                = $order->get_meta($meta_key);
+
+        // Only a refund recorded with an unknown result
+        if(!is_array($refund_data) || !isset($refund_data['amount']))
+        {
+            return;
+        }
+
+        $cents                      = (int) round((float) $refund_data['amount'] * 100);
+        $removed                    = false;
+
+        // The newest refund of the declined amount (refunds are listed newest first)
+        foreach($order->get_refunds() as $refund)
+        {
+            if((int) round((float) $refund->get_amount() * 100) === $cents)
+            {
+                $refund_id          = $refund->get_id();
+                $refund->delete(true);
+                do_action('woocommerce_refund_deleted', $refund_id, $order->get_id());
+                $removed            = true;
+                break;
+            }
+        }
+
+        // The refunded totals of the order are read again
+        if($removed && class_exists('WC_Cache_Helper') && method_exists('WC_Cache_Helper', 'invalidate_cache_group'))
+        {
+            \WC_Cache_Helper::invalidate_cache_group('orders');
+        }
+
+        $order                      = wc_get_order($order->get_id());
+        $order->delete_meta_data($meta_key);
+
+        if(!$removed)
+        {
+            $order->add_order_note
+            (
+                __('The refund was declined by the payment gateway', 'paynet-easy-gateway') . ': '
+                . wc_format_decimal($refund_data['amount'], 2) . ' ' . $order->get_currency() . '. '
+                . __('No matching refund found in the order: check the refunds of the order.', 'paynet-easy-gateway')
+            );
+            $order->save();
+            return;
+        }
+
+        $order->add_order_note
+        (
+            __('The refund was declined by the payment gateway', 'paynet-easy-gateway') . ': '
+            . wc_format_decimal($refund_data['amount'], 2) . ' ' . $order->get_currency() . '. '
+            . __('The refund has been removed from the order.', 'paynet-easy-gateway')
+        );
+
+        // The order became refunded by this refund only: its previous status is restored
+        if($order->has_status('refunded') && !empty($refund_data['status']) && $refund_data['status'] !== 'refunded'
+           && (int) round((float) $order->get_total_refunded() * 100) < (int) round((float) $order->get_total() * 100))
+        {
+            $order->update_status($refund_data['status'], __('The refund was declined by the payment gateway', 'paynet-easy-gateway'));
+            return;
+        }
+
+        $order->save();
+    }
+
     public function notice($message)
     {
         return $this->logger->notice($message);
@@ -1202,12 +1556,7 @@ class WCIntegration                 implements IntegrationInterface
                 throw new \Exception('Error: '.$property.' is undefined');
             }
             
-            $data[$property]        = trim((string) $_POST[$property]);
-        }
-        
-        if(strlen($data['expire_year']) === 4)
-        {
-            $data['expire_year']    = substr($data['expire_year'], 2, 2);
+            $data[$property]        = self::normalizeCardField($property, $_POST[$property]);
         }
         
         return $data;

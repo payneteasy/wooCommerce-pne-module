@@ -55,6 +55,16 @@ class Data implements Serializable
      */
     public function serialize()
     {
+        return serialize($this->__serialize());
+    }
+
+    /**
+     * Object scalar, array and serializable properties (PHP 7.4+ serialization)
+     *
+     * @return      array
+     */
+    public function __serialize(): array
+    {
         $objectData = array();
 
         foreach ($this as $propertyName => $propertyValue)
@@ -67,7 +77,7 @@ class Data implements Serializable
             }
         }
 
-        return serialize($objectData);
+        return $objectData;
     }
 
     /**
@@ -77,9 +87,17 @@ class Data implements Serializable
      */
     public function unserialize($serialized)
     {
-        $objectData = Serialization::unserialize($serialized);
+        $this->__unserialize((array) Serialization::unserialize($serialized));
+    }
 
-        foreach ((array) $objectData as $propertyName => $propertyValue)
+    /**
+     * Restores object properties (PHP 7.4+ serialization)
+     *
+     * @param       array       $objectData     Object data
+     */
+    public function __unserialize(array $objectData): void
+    {
+        foreach ($objectData as $propertyName => $propertyValue)
         {
             // Only the properties of this class are restored
             if (!is_string($propertyName) || !property_exists($this, $propertyName))

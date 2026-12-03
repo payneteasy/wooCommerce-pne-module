@@ -150,7 +150,7 @@ class Gateway                       extends     \WC_Payment_Gateway
             
             return false;
         }
-        catch (\Exception $exception)
+        catch (\Throwable $exception)
         {
             wc_add_notice(__('Validation error', 'paynet-easy-gateway'), 'error');
             
@@ -255,6 +255,21 @@ class Gateway                       extends     \WC_Payment_Gateway
         return 1;
     }
 
+    /**
+     * The card form on the shop page is offered only over HTTPS
+     *
+     * @return bool
+     */
+    public function is_available()
+    {
+        if($this->wc_integration->defineIntegrationMethod() === Transaction::METHOD_INLINE && !is_ssl())
+        {
+            return false;
+        }
+
+        return parent::is_available();
+    }
+
     public function can_refund_order($order)
     {
         return true;
@@ -266,7 +281,7 @@ class Gateway                       extends     \WC_Payment_Gateway
         {
             $transaction            = $this->wc_integration->startRefund($order_id, $amount, $reason);
         }
-        catch (\Exception $exception)
+        catch (\Throwable $exception)
         {
             return new \WP_Error('payneteasy_refund', $exception->getMessage());
         }
@@ -342,6 +357,12 @@ class Gateway                       extends     \WC_Payment_Gateway
 
         if(empty($data)) {
             return;
+        }
+
+        // Card details are shown only from the status answer of the gateway
+        if(empty($data['type']) || $data['type'] !== 'status-response')
+        {
+            $data                   = array_intersect_key($data, ['status' => true]);
         }
 
         $status                     = !empty($data['status']) ? ucfirst($data['status']) : '';

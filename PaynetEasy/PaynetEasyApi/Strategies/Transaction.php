@@ -2,6 +2,7 @@
 namespace PaynetEasy\PaynetEasyApi\Strategies;
 
 use PaynetEasy\PaynetEasyApi\PaymentData\PaymentTransaction;
+use PaynetEasy\PaynetEasyApi\Transport\CallbackResponse;
 use PaynetEasy\PaynetEasyApi\Transport\Response;
 
 /**
@@ -79,7 +80,14 @@ class Transaction          extends PaymentTransaction
      * @var array
      */
     protected $callbackData              = [];
-    
+
+    /**
+     * Status answer of the gateway (server to server) for this transaction
+     *
+     * @var Response|null
+     */
+    protected $statusResponse;
+
     /**
      * Transaction constructor.
      *
@@ -243,6 +251,40 @@ class Transaction          extends PaymentTransaction
         return $this;
     }
     
+    /**
+     * Status answer of the gateway: the response itself when it is a status answer
+     *
+     * @return Response|null
+     */
+    public function getStatusResponse()
+    {
+        if($this->statusResponse !== null)
+        {
+            return $this->statusResponse;
+        }
+
+        // Data sent through the customer browser is never a status answer
+        if($this->response !== null && !$this->response instanceof CallbackResponse
+           && $this->response->getType() === 'status-response')
+        {
+            return $this->response;
+        }
+
+        return null;
+    }
+
+    /**
+     * @param Response|null $response
+     *
+     * @return $this
+     */
+    public function setStatusResponse(?Response $response = null)
+    {
+        $this->statusResponse       = $response;
+
+        return $this;
+    }
+
     /**
      * @return Transaction
      */

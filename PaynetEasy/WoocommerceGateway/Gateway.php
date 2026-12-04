@@ -136,7 +136,7 @@ class Gateway                       extends     \WC_Payment_Gateway
     {
         try
         {
-            $errors                 = $this->wc_integration->validateData($_POST);
+            $errors                 = $this->wc_integration->validateData(wp_unslash($_POST));
             
             if(empty($errors))
             {
@@ -164,19 +164,73 @@ class Gateway                       extends     \WC_Payment_Gateway
      * @param   int                 $order_id
      *
      * @return  array
-     *
-     * @throws  \Exception
      */
     public function process_payment($order_id)
     {
-        $transaction                = $this->wc_integration->startPayment($order_id);
+        try
+        {
+            $transaction            = $this->wc_integration->startPayment($order_id);
 
-        // Redirect to the thank you page
-        return
-        [
-            'result'                => 'success',
-            'redirect'              => $this->define_redirect_for_transaction($transaction)
-        ];
+            if($transaction->isWithoutAnswer())
+            {
+                // The earlier sale may have been charged: no new sale until its result is known
+                $text               = WCIntegration::TEXT_UNKNOWN;
+            }
+            elseif($transaction->isDeclined() || $transaction->isError())
+            {
+                $text               = WCIntegration::TEXT_DECLINED;
+            }
+            else
+            {
+                // Redirect to the payment form, the progress page or the thank you page
+                return
+                [
+                    'result'        => 'success',
+                    'redirect'      => $this->define_redirect_for_transaction($transaction)
+                ];
+            }
+        }
+        catch (\Throwable $exception)
+        {
+            // Details go to the log and to the order notes only
+            $this->error($order_id.': Payment is not started: '.WCIntegration::safeErrorText($exception));
+            $text                   = WCIntegration::startFailureText($exception);
+        }
+
+        wc_add_notice(WCIntegration::customerText($text), 'error');
+
+        return ['result' => 'failure', 'redirect' => ''];
+    }
+
+    /**
+     * Notice for the customer with one of the fixed texts
+     *
+     * @param string $text  One of the WCIntegration::TEXT_* constants
+     * @param string $type
+     */
+    public function add_customer_notice($text, $type = 'error')
+    {
+        if(function_exists('wc_add_notice') && function_exists('WC') && WC()->session)
+        {
+            wc_add_notice(WCIntegration::customerText($text), $type);
+        }
+    }
+
+    /**
+     * Writes an error of a customer page to the log
+     *
+     * @param string     $where
+     * @param \Throwable $exception
+     */
+    public function log_failure($where, \Throwable $exception)
+    {
+        try
+        {
+            $this->error($where.': '.WCIntegration::safeErrorText($exception));
+        }
+        catch (\Throwable $ignored)
+        {
+        }
     }
 
     /**
@@ -212,40 +266,48 @@ class Gateway                       extends     \WC_Payment_Gateway
      * Handler for callback from PaynetEsy
      *
      * @return int
-     *
-     * @throws \Exception
      */
     public function on_callback()
     {
-        return $this->wc_integration->processCallback();
+        try
+        {
+            return $this->wc_integration->processCallback();
+        }
+        catch (\Throwable $exception)
+        {
+            // Not processed: the gateway repeats the notification
+            $this->log_failure('Callback', $exception);
+            status_header(500);
+            return -500;
+        }
     }
 
     /**
      * Handler for redirect (customer return to site) from PaynetEasy
      *
      * @return  int
-     *
-     * @throws  \Exception
      */
     public function on_redirect()
     {
         try
         {
             $transaction        = $this->wc_integration->processRedirect();
+            $redirect           = $this->define_redirect_for_transaction($transaction);
+
+            if($transaction->getState() === Transaction::STATE_DONE && ($transaction->isDeclined() || $transaction->isError()))
+            {
+                $this->add_customer_notice(WCIntegration::TEXT_DECLINED);
+            }
         }
         catch (\Throwable $exception)
         {
             // The result is not known from this request (bad data, unknown transaction,
             // gateway error): the customer gets a page of the shop, not a server error.
-            if(function_exists('wc_add_notice'))
-            {
-                wc_add_notice(__('The payment result is not known yet. If the payment was made, the order will be updated shortly.', 'paynet-easy-gateway'), 'notice');
-            }
+            $this->log_failure('Customer return', $exception);
+            $this->add_customer_notice(WCIntegration::TEXT_UNKNOWN, 'notice');
             wp_safe_redirect(wc_get_page_permalink('shop'));
             return 1;
         }
-
-        $redirect               = $this->define_redirect_for_transaction($transaction);
 
         if($redirect !== null)
         {
@@ -283,7 +345,16 @@ class Gateway                       extends     \WC_Payment_Gateway
         }
         catch (\Throwable $exception)
         {
-            return new \WP_Error('payneteasy_refund', $exception->getMessage());
+            // Details go to the log and to the order notes only
+            $this->log_failure($order_id.': Refund', $exception);
+
+            // The request left and the gateway does not show the refund
+            if($this->wc_integration->isRefundResultUnknown())
+            {
+                return new \WP_Error('payneteasy_refund', WCIntegration::refundUnknownText());
+            }
+
+            return new \WP_Error('payneteasy_refund', __('The refund was not made: the request was not sent to the payment gateway or the gateway refused it. See the order notes for details.', 'paynet-easy-gateway'));
         }
 
         // Report a refund only when the gateway accepted it.

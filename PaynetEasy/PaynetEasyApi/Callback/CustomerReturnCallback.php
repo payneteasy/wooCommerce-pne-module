@@ -9,6 +9,20 @@ use PaynetEasy\PaynetEasyApi\Exception\ValidationException;
 class CustomerReturnCallback extends AbstractCallback
 {
     /**
+     * A customer may return while the payment is still processing
+     *
+     * {@inheritdoc}
+     */
+    static protected $allowedStatuses = array
+    (
+        PaymentTransaction::STATUS_APPROVED,
+        PaymentTransaction::STATUS_DECLINED,
+        PaymentTransaction::STATUS_FILTERED,
+        PaymentTransaction::STATUS_ERROR,
+        PaymentTransaction::STATUS_PROCESSING
+    );
+
+    /**
      * {@inheritdoc}
      */
     static protected $callbackFieldsDefinition = array

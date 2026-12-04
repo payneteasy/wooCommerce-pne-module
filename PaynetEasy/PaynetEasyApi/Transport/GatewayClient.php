@@ -69,11 +69,17 @@ class GatewayClient implements GatewayClientInterface
             $error_message  = "Error occurred. HTTP code: '{$error_code}'";
         }
 
+        // The connection (TLS included) was ready for the request, or request data was sent
+        $connected = curl_getinfo($curl, CURLINFO_PRETRANSFER_TIME) > 0
+                  || curl_getinfo($curl, CURLINFO_REQUEST_SIZE) > 0;
+
         curl_close($curl);
 
         if (!empty($error_message))
         {
-            throw new RequestException($error_message, $error_code);
+            $exception = new RequestException($error_message, $error_code);
+
+            throw $exception->setConnected($connected);
         }
         else
         {

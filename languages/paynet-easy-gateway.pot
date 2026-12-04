@@ -302,3 +302,51 @@ msgstr ""
 #: templates/progress.php:124
 msgid "Update"
 msgstr ""
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "The payment could not be started. Please try again later or choose another payment method."
+msgstr ""
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "The payment was declined. Please try again or choose another payment method."
+msgstr ""
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "The payment is being processed. This page will refresh automatically; please do not pay for the order again."
+msgstr ""
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "The payment result is not known yet. Please do not pay for the order again: the shop will check the payment and contact you."
+msgstr ""
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "Please check your phone number and address and try again."
+msgstr ""
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "The result of the earlier payment attempt was not received. Check the PaynetEasy account before the order is paid again."
+msgstr ""
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "but the order is already paid by another payment: check the PaynetEasy account and refund this payment there"
+msgstr ""
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "The result of the refund is not known: the payment gateway did not answer. Check the PaynetEasy account before refunding again."
+msgstr ""
+
+#: PaynetEasy/WoocommerceGateway/Gateway.php
+msgid "The refund was not made: the request was not sent to the payment gateway or the gateway refused it. See the order notes for details."
+msgstr ""
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "The refund was not made"
+msgstr ""
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "The refund was approved by the payment gateway"
+msgstr ""
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "The refund is not recorded in the order in full: check the refunds of the order."
+msgstr ""

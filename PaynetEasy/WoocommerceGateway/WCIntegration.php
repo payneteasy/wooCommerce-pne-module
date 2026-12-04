@@ -33,8 +33,38 @@ class WCIntegration                 implements IntegrationInterface
      */
     const LOCK_TIMEOUT              = 70;
 
+    /**
+     * Texts shown to the customer
+     */
+    const TEXT_NOT_STARTED          = 'not_started';
+    const TEXT_DECLINED             = 'declined';
+    const TEXT_PROCESSING           = 'processing';
+    const TEXT_UNKNOWN              = 'unknown';
+    const TEXT_CHECK_DATA           = 'check_data';
+
+    /** Order meta: the gateway refund total already recorded in the order */
+    const REVERSAL_TOTAL_META       = '_paynet_reversal_total';
+
+    /** Order meta: a chargeback of the payment is recorded in the order */
+    const CHARGEBACK_META           = '_paynet_chargeback';
+
     /** @var bool A refund request of the shop is being processed */
     protected $refund_by_shop       = false;
+
+    /** @var int Gateway refund total, in cents, that includes the refund being processed */
+    protected $refund_expected      = null;
+
+    /** @var bool The refund request got no answer: its result is asked from the gateway */
+    protected $refund_no_answer     = false;
+
+    /** @var bool The order has no earlier approved refund */
+    protected $refund_first         = false;
+
+    /** @var string Serial number of the answer to the refund request */
+    protected $refund_serial        = '';
+
+    /** @var bool The result of the last refund request is not known */
+    protected $refund_unknown       = false;
     
     protected $table                = '';
     
@@ -63,6 +93,49 @@ class WCIntegration                 implements IntegrationInterface
         $this->logger               = $logger;
     }
     
+    /**
+     * The text shown to the customer: gateway answers and error details are never shown
+     *
+     * @param string $code  One of the TEXT_* constants
+     *
+     * @return string
+     */
+    public static function customerText($code)
+    {
+        switch ($code)
+        {
+            case self::TEXT_DECLINED:
+                return __('The payment was declined. Please try again or choose another payment method.', 'paynet-easy-gateway');
+            case self::TEXT_PROCESSING:
+                return __('The payment is being processed. This page will refresh automatically; please do not pay for the order again.', 'paynet-easy-gateway');
+            case self::TEXT_UNKNOWN:
+                return __('The payment result is not known yet. Please do not pay for the order again: the shop will check the payment and contact you.', 'paynet-easy-gateway');
+            case self::TEXT_CHECK_DATA:
+                return __('Please check your phone number and address and try again.', 'paynet-easy-gateway');
+            default:
+                return __('The payment could not be started. Please try again later or choose another payment method.', 'paynet-easy-gateway');
+        }
+    }
+
+    /**
+     * Code of the customer text for a payment that was not started
+     *
+     * @param \Throwable $exception
+     *
+     * @return string
+     */
+    public static function startFailureText(\Throwable $exception)
+    {
+        // The request was not built: customer name, phone or address do not fit the gateway fields
+        if($exception instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException
+           && preg_match("/property path 'payment\\.(billingAddress\\.|customer\\.(firstName|lastName|email)')/", $exception->getMessage()))
+        {
+            return self::TEXT_CHECK_DATA;
+        }
+
+        return self::TEXT_NOT_STARTED;
+    }
+
     /**
      * @param array $data
      *
@@ -169,21 +242,102 @@ class WCIntegration                 implements IntegrationInterface
 
         try
         {
+            // The open sale of the order, if any, is used again by the strategy
+            $open                   = $this->findTransactionByOrderId($order_id, [
+                'transaction_type'  => Transaction::SALE,
+                'state'             => [Transaction::STATE_NEW, Transaction::STATE_PROCESSING],
+            ]);
+
             $this->payment_strategy->assignOrderId($order_id);
             $this->payment_strategy->execute();
+
+            $transaction            = $this->payment_strategy->getTransaction();
+
+            if($open !== null && $transaction !== null
+               && (string) $open->getTransactionId() === (string) $transaction->getTransactionId())
+            {
+                $transaction        = $this->reopenPaymentForm($transaction);
+            }
         }
         finally
         {
             $this->unlockOrder($lock);
         }
         
-        $transaction                = $this->payment_strategy->getTransaction();
         // save transaction id into session
         WC()->session->set(self::TRANSACTION_ID, $transaction->getTransactionId());
         
         return $transaction;
     }
     
+    /**
+     * A repeated payment of an order with an open payment form: the customer
+     * gets the same form while the gateway still waits for it and the order
+     * amount is the same, otherwise a new form.
+     *
+     * @param Transaction $transaction  The open sale after its status was asked
+     *
+     * @return Transaction
+     * @throws \Exception
+     */
+    protected function reopenPaymentForm(Transaction $transaction)
+    {
+        $finished                   = $transaction->getState() === Transaction::STATE_DONE
+                                    && ($transaction->isDeclined() || $transaction->isError());
+
+        // Direct payment: the earlier attempt is closed as declined, the card entered now is used
+        if($transaction->getIntegrationMethod() === Transaction::METHOD_INLINE && $finished)
+        {
+            $this->debug($transaction->getOrderId().": New sale instead of transaction {$transaction->getTransactionId()}");
+
+            $this->payment_strategy->assignTransaction($this->newTransaction($transaction->getOrderId()));
+            $this->payment_strategy->execute();
+
+            return $this->payment_strategy->getTransaction();
+        }
+
+        if($transaction->getIntegrationMethod() !== Transaction::METHOD_FORM || $transaction->isRedirect())
+        {
+            return $transaction;
+        }
+
+        if(!$finished && !$transaction->isProcessing())
+        {
+            return $transaction;
+        }
+
+        // The gateway did not say what happened to the open form: no second sale is sent,
+        // the customer waits on the progress page
+        if(!$finished && $transaction->getStatusResponse() === null)
+        {
+            return $transaction;
+        }
+
+        // The stored form is used only when the gateway has just reported the sale as processing
+        if(!$finished)
+        {
+            $order                  = wc_get_order($transaction->getOrderId());
+            $sale                   = $order ? $order->get_meta('_paynet_sale_'.$transaction->getTransactionId()) : null;
+
+            if(is_array($sale) && isset($sale['amount'], $sale['currency'], $sale['form_url'])
+               && is_string($sale['form_url']) && stripos($sale['form_url'], 'https://') === 0
+               && strtoupper((string) $sale['currency']) === strtoupper($order->get_currency())
+               && (int) round((float) $sale['amount'] * 100) === (int) round((float) $this->defineOrderTotal($order) * 100))
+            {
+                $this->debug($transaction->getOrderId().": The payment form of transaction {$transaction->getTransactionId()} is used again");
+
+                return $transaction->setFormUrl($sale['form_url']);
+            }
+        }
+
+        $this->debug($transaction->getOrderId().": New payment form instead of transaction {$transaction->getTransactionId()}");
+
+        $this->payment_strategy->assignTransaction($this->newTransaction($transaction->getOrderId()));
+        $this->payment_strategy->execute();
+
+        return $this->payment_strategy->getTransaction();
+    }
+
     /**
      * @return Transaction
      * @throws \Exception
@@ -219,6 +373,18 @@ class WCIntegration                 implements IntegrationInterface
             $this->payment_strategy->assignTransaction($this->findTransactionById($transaction_id));
 
             $this->payment_strategy->execute();
+        }
+        catch (\Exception $exception)
+        {
+            // The payment was closed with an error by this request: it is shown as finished
+            $transaction            = $this->findTransactionById($transaction_id);
+
+            if($transaction->getState() === Transaction::STATE_DONE && ($transaction->isDeclined() || $transaction->isError()))
+            {
+                return $transaction;
+            }
+
+            throw $exception;
         }
         finally
         {
@@ -373,6 +539,17 @@ class WCIntegration                 implements IntegrationInterface
         }
         catch (\Exception $exception)
         {
+            // The status request that confirms the notification got no answer:
+            // not processed, the gateway repeats the callback
+            if($exception instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException
+               && ($exception->getPrevious() instanceof \PaynetEasy\PaynetEasyApi\Exception\RequestException
+                   || $exception->getPrevious() instanceof \PaynetEasy\PaynetEasyApi\Exception\ResponseException))
+            {
+                $this->error($exception->getMessage());
+                status_header(503);
+                return -6;
+            }
+
             $transaction                = $this->payment_strategy->getTransaction();
             
             // A notification about a payment unknown to the shop changes nothing
@@ -575,6 +752,21 @@ class WCIntegration                 implements IntegrationInterface
         
         $transaction->setPayment(new Payment($data));
         
+        // The gateway refund total recorded in the order before this refund, and with it
+        $amount_cents               = (int) round((float) $data['amount'] * 100);
+        $pending_cents              = array_sum(array_column($this->findPendingRefunds($order), 'cents'));
+        $before_cents               = $this->knownReversalCents($order, $pending_cents, $amount_cents);
+
+        $this->refund_expected      = $before_cents + $amount_cents;
+        $this->refund_first         = $this->findTransactionByOrderId($order_id, [
+            'transaction_type'      => [Transaction::REVERSAL, Transaction::CHARGEBACK],
+            'state'                 => Transaction::STATE_DONE,
+            'status'                => Transaction::STATUS_APPROVED,
+        ]) === null;
+        $this->refund_serial        = '';
+        $this->refund_no_answer     = false;
+        $this->refund_unknown       = false;
+
         // WooCommerce records the refund and the order status itself when this request succeeds
         $this->refund_by_shop       = true;
 
@@ -584,11 +776,36 @@ class WCIntegration                 implements IntegrationInterface
             $this->payment_strategy->execute();
             $transaction            = $this->payment_strategy->getTransaction();
 
+            // The request left and got no answer: the result is asked from the gateway
+            $this->refund_no_answer = $transaction !== null && $transaction->isProcessing() && $transaction->getResponse() === null;
+
+            if($transaction !== null && $transaction->getResponse() !== null && isset($transaction->getResponse()['serial-number'])
+               && is_scalar($transaction->getResponse()['serial-number']))
+            {
+                $this->refund_serial = trim((string) $transaction->getResponse()['serial-number']);
+            }
+
             // The gateway has only accepted the request: ask a few times for the result
             for($attempt = 0; $attempt < self::REFUND_STATUS_RETRIES && $transaction !== null && $transaction->isProcessing(); $attempt++)
             {
                 sleep(1);
-                $this->payment_strategy->execute();
+
+                try
+                {
+                    $this->payment_strategy->execute();
+                }
+                catch (\Exception $exception)
+                {
+                    if(!$this->refund_no_answer)
+                    {
+                        throw $exception;
+                    }
+
+                    // The status answer says nothing about this refund
+                    $this->error($order_id.': Refund status: '.$exception->getMessage());
+                    break;
+                }
+
                 $transaction        = $this->payment_strategy->getTransaction();
             }
         }
@@ -619,6 +836,46 @@ class WCIntegration                 implements IntegrationInterface
         finally
         {
             $this->refund_by_shop   = false;
+        }
+
+        $approved                   = $transaction !== null && $transaction->getState() === Transaction::STATE_DONE && $transaction->isApproved();
+
+        // No answer to the refund request and the gateway does not show the refund:
+        // nothing is recorded, a later gateway notification records it by the refund total
+        if($this->refund_no_answer && !$approved)
+        {
+            $this->refund_no_answer = false;
+            $this->refund_unknown   = true;
+
+            try
+            {
+                if($transaction !== null && $transaction->getState() !== Transaction::STATE_DONE)
+                {
+                    $transaction->setStatus(Transaction::STATUS_ERROR);
+                    $transaction->setState(Transaction::STATE_DONE);
+                    $this->saveTransaction($transaction);
+                }
+
+                $this->saveReversalTotal($order_id, $before_cents);
+
+                wc_get_order($order_id)->add_order_note
+                (
+                    self::refundUnknownText().' ('.wc_format_decimal($data['amount'], 2).' '.$data['currency'].')'
+                );
+            }
+            catch (\Throwable $exception)
+            {
+                $this->error($order_id.': Refund result is not known: '.$exception->getMessage());
+            }
+
+            throw new PaynetException('The result of the refund is not known');
+        }
+
+        $this->refund_no_answer     = false;
+
+        if($approved)
+        {
+            $this->saveReversalTotal($order_id, $this->refund_expected);
         }
 
         if($transaction !== null && $transaction->isProcessing() && $order)
@@ -688,6 +945,10 @@ class WCIntegration                 implements IntegrationInterface
         $transaction->setIntegrationMethod($result['integration_method']);
         $transaction->setTransactionType($result['transaction_type']);
         $transaction->setHtml($result['html'] ?? '');
+
+        // Stored in the time zone of PHP, as saveTransaction() writes it
+        $created                    = empty($result['date_create']) ? false : strtotime($result['date_create']);
+        $transaction->setCreatedAt($created === false || $created <= 0 ? null : $created);
         
         // restore payment data
         if(!empty($result['paynet_order_id']))
@@ -859,11 +1120,20 @@ class WCIntegration                 implements IntegrationInterface
 
             if($order && !$order->get_meta('_paynet_sale_'.$transaction->getTransactionId()))
             {
-                $order->update_meta_data('_paynet_sale_'.$transaction->getTransactionId(),
+                $sale               =
                 [
                     'amount'        => number_format((float) $payment->getAmount(), 2, '.', ''),
                     'currency'      => strtoupper((string) $payment->getCurrency())
-                ]);
+                ];
+
+                // The payment form of the sale: a repeated payment leads to it again
+                if($response instanceof Response && !$response instanceof CallbackResponse
+                   && $response->getNeededAction() === Response::NEEDED_REDIRECT && $response->hasRedirectUrl())
+                {
+                    $sale['form_url'] = (string) $response->getRedirectUrl();
+                }
+
+                $order->update_meta_data('_paynet_sale_'.$transaction->getTransactionId(), $sale);
                 $order->save();
             }
         }
@@ -1125,6 +1395,21 @@ class WCIntegration                 implements IntegrationInterface
     
         $errors                     = implode("\n", $errors);
 
+        // A refund that was not made changes nothing in the order
+        if($transaction->isReversal())
+        {
+            if(!$this->refund_no_answer)
+            {
+                $order->add_order_note
+                (
+                    __('The refund was not made', 'paynet-easy-gateway')
+                    . " (transaction_id = $transaction_id):\n".self::safeErrorText($errors)
+                );
+            }
+
+            return;
+        }
+
         // A paid order is changed only by a reversal, never by an error.
         if($order->is_paid())
         {
@@ -1202,14 +1487,25 @@ class WCIntegration                 implements IntegrationInterface
             return;
         }
     
+        $transaction_id             = $transaction->getTransactionId();
+        $paynet_id                  = $transaction->getResponse() !== null ? $transaction->getResponse()->getPaymentPaynetId() : '';
+
         // Complete the order once: the customer return and the callback both get here
         if($order->is_paid())
         {
+            // Paid by another attempt: this approved payment is one too many
+            if((string) $order->get_transaction_id() !== '' && (string) $order->get_transaction_id() !== (string) $transaction_id)
+            {
+                $order->add_order_note
+                (
+                    __('Payment approved', 'paynet-easy-gateway')
+                    . " (transaction_id = $transaction_id, paynet id = $paynet_id), "
+                    . __('but the order is already paid by another payment: check the PaynetEasy account and refund this payment there', 'paynet-easy-gateway')
+                );
+            }
+
             return;
         }
-
-        $transaction_id             = $transaction->getTransactionId();
-        $paynet_id                  = $transaction->getResponse()->getPaymentPaynetId();
 
         // A cancelled order is not opened again by a late payment
         if($order->has_status('cancelled'))
@@ -1322,14 +1618,29 @@ class WCIntegration                 implements IntegrationInterface
         );
     }
     
+    /**
+     * @param Transaction $transaction
+     */
+    public function onUnknownResultExpired(Transaction $transaction)
+    {
+        $order                      = empty($transaction->getOrderId()) ? null : wc_get_order($transaction->getOrderId());
+
+        if(empty($order))
+        {
+            return;
+        }
+
+        $order->add_order_note
+        (
+            __('The result of the earlier payment attempt was not received. Check the PaynetEasy account before the order is paid again.', 'paynet-easy-gateway')
+            . ' (transaction_id = '.$transaction->getTransactionId().')'
+        );
+    }
+    
     public function onException(\Exception $exception)
     {
-        // Notices exist only for a customer session (not for REST API or cron)
-        if(function_exists('wc_add_notice') && function_exists('WC') && WC()->session)
-        {
-            wc_add_notice(__('Error during payment processing', 'paynet-easy-gateway'), 'error');
-        }
-        
+        // The text for the customer is chosen by the entry point
+
         // Try get order
         $transaction                = $this->payment_strategy->getTransaction();
         
@@ -1374,11 +1685,14 @@ class WCIntegration                 implements IntegrationInterface
         $reversal_amount            = $status_response !== null && isset($status_response['total-reversal-amount']) && is_scalar($status_response['total-reversal-amount'])
                                     ? trim((string) $status_response['total-reversal-amount']) : '';
 
+        $label                      = $transaction->getTransactionType() === Transaction::CHARGEBACK
+                                    ? __('Payment chargeback', 'paynet-easy-gateway') : __('Payment reversal', 'paynet-easy-gateway');
+
         if(!is_numeric($reversal_amount) || (float) $reversal_amount <= 0)
         {
             $order->add_order_note
             (
-                __('Payment reversal', 'paynet-easy-gateway') . ': '
+                $label . ': '
                 . __('the refunded total is not known, order status not changed. Check the payment in the PaynetEasy account.', 'paynet-easy-gateway')
             );
             return;
@@ -1388,21 +1702,462 @@ class WCIntegration                 implements IntegrationInterface
         {
             $order->add_order_note
             (
-                __('Payment reversal', 'paynet-easy-gateway') . ': ' . wc_format_decimal($reversal_amount, 2)
+                $label . ': ' . wc_format_decimal($reversal_amount, 2)
             );
             return;
         }
     
-        if($transaction->getTransactionType() === Transaction::CHARGEBACK)
+        if(!$order->has_status('refunded'))
         {
-            $order->update_status('refunded', __('Payment chargeback', 'paynet-easy-gateway'));
+            $order->update_status('refunded', $label);
         }
-        else
+    }
+    
+    /**
+     * Text for the merchant: the result of a refund is not known
+     *
+     * @return string
+     */
+    public static function refundUnknownText()
+    {
+        return __('The result of the refund is not known: the payment gateway did not answer. Check the PaynetEasy account before refunding again.', 'paynet-easy-gateway');
+    }
+
+    /**
+     * TRUE if the result of the last refund request is not known
+     *
+     * @return bool
+     */
+    public function isRefundResultUnknown()
+    {
+        return $this->refund_unknown;
+    }
+
+    /**
+     * @param Transaction $transaction
+     *
+     * @return string|null
+     */
+    public function getSaleAmount(Transaction $transaction)
+    {
+        $order                      = empty($transaction->getOrderId()) || $transaction->getTransactionId() === null
+                                    ? null : wc_get_order($transaction->getOrderId());
+        $sale                       = $order ? $order->get_meta('_paynet_sale_'.$transaction->getTransactionId()) : null;
+
+        return is_array($sale) && isset($sale['amount']) && is_numeric($sale['amount']) ? (string) $sale['amount'] : null;
+    }
+
+    /**
+     * Refund total of the gateway status answer in cents, NULL when the answer does not carry it
+     *
+     * @param Response|array $response
+     *
+     * @return int|null
+     */
+    protected static function reversalTotalCents($response)
+    {
+        $total                      = isset($response['total-reversal-amount']) && is_scalar($response['total-reversal-amount'])
+                                    ? trim((string) $response['total-reversal-amount']) : '';
+
+        return is_numeric($total) && (float) $total >= 0 ? (int) round((float) $total * 100) : null;
+    }
+
+    /**
+     * Refunds of the shop that still wait for their result, oldest first
+     *
+     * @param \WC_Order $order
+     *
+     * @return array  Items with the keys "transaction" and "cents" (the refund amount, 0 when not known)
+     */
+    protected function findPendingRefunds(\WC_Order $order)
+    {
+        global $wpdb;
+
+        $rows                       = $wpdb->get_results($wpdb->prepare
+        (
+            "SELECT * FROM {$this->table} WHERE order_id = %d AND transaction_type IN ('reversal', 'chargeback')"
+            ." AND state = 'processing' ORDER BY transaction_id ASC",
+            $order->get_id()
+        ), ARRAY_A);
+
+        $pending                    = [];
+
+        foreach((array) $rows as $row)
+        {
+            $data                   = $order->get_meta('_paynet_refund_'.$row['transaction_id']);
+
+            $pending[]              =
+            [
+                'transaction'       => $this->initTransaction(new Transaction($this), $row),
+                'cents'             => is_array($data) && isset($data['amount']) && is_numeric($data['amount'])
+                                     ? (int) round((float) $data['amount'] * 100) : 0
+            ];
+        }
+
+        return $pending;
+    }
+
+    /**
+     * The gateway refund total, in cents, that is already recorded in the order
+     *
+     * @param \WC_Order $order
+     * @param int       $pending_cents  Refunds of the order that wait for their result
+     * @param int       $current_cents  The refund being made now
+     *
+     * @return int
+     */
+    protected function knownReversalCents(\WC_Order $order, $pending_cents = 0, $current_cents = 0)
+    {
+        $stored                     = $order->get_meta(self::REVERSAL_TOTAL_META);
+
+        if(is_numeric($stored))
+        {
+            return (int) round((float) $stored * 100);
+        }
+
+        // Orders refunded before the total was stored: the total of the newest recorded refund
+        $last                       = $this->findTransactionByOrderId($order->get_id(), [
+            'transaction_type'      => [Transaction::REVERSAL, Transaction::CHARGEBACK],
+            'state'                 => Transaction::STATE_DONE,
+            'status'                => Transaction::STATUS_APPROVED,
+        ]);
+
+        if($last === null)
+        {
+            return 0;
+        }
+
+        $total                      = self::reversalTotalCents($last->getCallbackData());
+
+        if($total !== null)
+        {
+            return $total;
+        }
+
+        return max(0, (int) round((float) $order->get_total_refunded() * 100) - (int) $pending_cents - (int) $current_cents);
+    }
+
+    /**
+     * @param int|string $order_id
+     * @param int        $cents
+     */
+    protected function saveReversalTotal($order_id, $cents)
+    {
+        $order                      = wc_get_order($order_id);
+
+        if($order)
+        {
+            $order->update_meta_data(self::REVERSAL_TOTAL_META, number_format(max(0, (int) $cents) / 100, 2, '.', ''));
+            $order->save();
+        }
+    }
+
+    /**
+     * A reversal or chargeback reported by the gateway is stored as a finished transaction
+     *
+     * @param Transaction $sale
+     * @param string      $type
+     * @param Response    $response
+     *
+     * @return Transaction
+     */
+    protected function newGatewayReversal(Transaction $sale, $type, Response $response)
+    {
+        $reversal                   = $this->newTransaction($sale->getOrderId(), false);
+        $reversal->setTransactionType($type);
+        $reversal->setOperation($type);
+        $reversal->setPayment(new Payment(['client_id' => $sale->getOrderId(), 'paynet_id' => $sale->getPayment()->getPaynetId()]));
+        $reversal->setResponse($response);
+        $reversal->setStatus(Transaction::STATUS_APPROVED);
+        $reversal->setState(Transaction::STATE_DONE);
+
+        return $reversal;
+    }
+
+    /**
+     * A refund of the shop that waited for its result gets it
+     *
+     * @param Transaction $reversal
+     * @param Response    $response
+     * @param bool        $approved
+     */
+    protected function finishPendingRefund(Transaction $reversal, Response $response, $approved)
+    {
+        $reversal->setResponse($response);
+        $reversal->setStatus($approved ? Transaction::STATUS_APPROVED : Transaction::STATUS_DECLINED);
+        $reversal->setState(Transaction::STATE_DONE);
+        $this->saveTransaction($reversal);
+
+        // Declined: the refund is removed from the order
+        if(!$approved)
+        {
+            $this->debug($reversal->getOrderId().": Reversal declined by the gateway {$reversal->getTransactionId()}");
+            $this->onReversalDeclined($reversal);
+            return;
+        }
+
+        $this->debug($reversal->getOrderId().": Reversal confirmed by the gateway {$reversal->getTransactionId()}");
+
+        $order                      = wc_get_order($reversal->getOrderId());
+        $meta_key                   = '_paynet_refund_'.$reversal->getTransactionId();
+        $refund_data                = $order ? $order->get_meta($meta_key) : null;
+
+        if(!$order)
+        {
+            return;
+        }
+
+        $order->delete_meta_data($meta_key);
+        $order->save();
+        $order->add_order_note
+        (
+            __('The refund was approved by the payment gateway', 'paynet-easy-gateway')
+            . (is_array($refund_data) && isset($refund_data['amount']) ? ': '.wc_format_decimal($refund_data['amount'], 2).' '.$order->get_currency() : '')
+        );
+    }
+
+    /**
+     * The status answer of the gateway reports a reversal or chargeback of the sale.
+     * The refund total of the gateway decides what is new for the order: refunds of
+     * the shop that waited for their result are finished, a reversal made outside
+     * the shop is recorded as a refund of the order. A repeated notification finds
+     * nothing new and changes nothing.
+     *
+     * @param Transaction $sale
+     * @param Response    $response
+     *
+     * @throws \Exception
+     */
+    public function reconcileReversal(Transaction $sale, Response $response)
+    {
+        $order                      = empty($sale->getOrderId()) ? null : wc_get_order($sale->getOrderId());
+
+        if(empty($order) || $sale->getPayment() === null)
+        {
+            return;
+        }
+
+        $order_id                   = $order->get_id();
+        $type                       = isset($response['transaction-type']) ? strtolower(trim((string) $response['transaction-type'])) : '';
+        $type                       = $type === Transaction::CHARGEBACK ? Transaction::CHARGEBACK : Transaction::REVERSAL;
+        $total                      = self::reversalTotalCents($response);
+        $pending                    = $this->findPendingRefunds($order);
+        $new                        = $total === null ? null
+                                    : $total - $this->knownReversalCents($order, array_sum(array_column($pending, 'cents')));
+
+        // Waiting refunds of the shop that the gateway total now includes:
+        // one refund of exactly the new amount, else the oldest ones that fit
+        if($new !== null && $new > 0)
+        {
+            $exact                  = array_search($new, array_column($pending, 'cents'), true);
+
+            foreach($pending as $key => $item)
+            {
+                if($item['cents'] > 0 && $item['cents'] <= $new && ($exact === false || $exact === $key))
+                {
+                    $this->finishPendingRefund($item['transaction'], $response, true);
+                    $new           -= $item['cents'];
+                    unset($pending[$key]);
+                }
+            }
+        }
+
+        $waiting                    = empty($pending) ? null : reset($pending)['transaction'];
+
+        // The gateway declined a reversal: the oldest waiting refund of the shop is undone
+        if(!$response->isApproved())
+        {
+            if($waiting !== null && $type === Transaction::REVERSAL)
+            {
+                $this->finishPendingRefund($waiting, $response, false);
+            }
+
+            if($total !== null)
+            {
+                $this->saveReversalTotal($order_id, $total - max(0, $new));
+            }
+
+            return;
+        }
+
+        // The gateway does not report the total: a waiting refund is finished,
+        // a reversal made outside the shop is recorded once
+        if($total === null && $type === Transaction::REVERSAL)
+        {
+            if($waiting !== null)
+            {
+                $this->finishPendingRefund($waiting, $response, true);
+
+                // A stored total grows by the finished refund
+                if(is_numeric($order->get_meta(self::REVERSAL_TOTAL_META)))
+                {
+                    $this->saveReversalTotal($order_id, $this->knownReversalCents($order) + reset($pending)['cents']);
+                }
+
+                return;
+            }
+
+            if($this->findTransactionByOrderId($order_id, [
+                'transaction_type'  => Transaction::REVERSAL,
+                'state'             => Transaction::STATE_DONE,
+                'status'            => Transaction::STATUS_APPROVED,
+            ]) !== null)
+            {
+                return;
+            }
+        }
+
+        if($type === Transaction::CHARGEBACK)
+        {
+            // A chargeback is recorded once, and again only when the gateway total has grown
+            if($order->get_meta(self::CHARGEBACK_META) && ($new === null || $new <= 0))
+            {
+                if($total !== null)
+                {
+                    $this->saveReversalTotal($order_id, $total);
+                }
+
+                return;
+            }
+
+            $order->update_meta_data(self::CHARGEBACK_META, (string) $sale->getPayment()->getPaynetId());
+
+            if($total !== null)
+            {
+                $order->update_meta_data(self::REVERSAL_TOTAL_META, number_format($total / 100, 2, '.', ''));
+            }
+
+            $order->save();
+
+            $reversal               = $this->newGatewayReversal($sale, $type, $response);
+
+            try
+            {
+                $this->saveTransaction($reversal);
+            }
+            catch (\Exception $exception)
+            {
+                $this->error($order_id.': Chargeback transaction is not saved: '.$exception->getMessage());
+            }
+
+            $this->debug($order_id.': Chargeback confirmed by the gateway');
+            $this->onReversal($reversal);
+            return;
+        }
+
+        // The total is not known: recorded with a note only
+        if($total === null)
+        {
+            $reversal               = $this->newGatewayReversal($sale, $type, $response);
+            $this->saveTransaction($reversal);
+            $this->onReversal($reversal);
+            return;
+        }
+
+        // Nothing new: a repeated notification
+        if($new <= 0)
+        {
+            $this->saveReversalTotal($order_id, $total);
+            return;
+        }
+
+        $reversal                   = $this->newGatewayReversal($sale, $type, $response);
+        $this->saveTransaction($reversal);
+        $this->debug($order_id.": Reversal confirmed by the gateway {$reversal->getTransactionId()}");
+        $this->recordGatewayRefund($order_id, $new, $total);
+    }
+
+    /**
+     * A reversal made outside the shop becomes a refund of the order
+     *
+     * @param int $order_id
+     * @param int $cents        The amount that is new for the order
+     * @param int $total_cents  The refund total of the gateway
+     */
+    protected function recordGatewayRefund($order_id, $cents, $total_cents)
+    {
+        $order                      = wc_get_order($order_id);
+        $remaining                  = (int) round(((float) $order->get_total() - (float) $order->get_total_refunded()) * 100);
+        $amount                     = min($cents, $remaining);
+        $refund                     = null;
+
+        if($amount > 0)
+        {
+            // Recorded in the order only: no request is sent to the gateway
+            $refund                 = wc_create_refund
+            ([
+                'order_id'          => $order_id,
+                'amount'            => number_format($amount / 100, 2, '.', ''),
+                'reason'            => __('Payment reversal', 'paynet-easy-gateway'),
+                'refund_payment'    => false
+            ]);
+        }
+
+        // Stored at once: a repeated notification does not create the refund again
+        $this->saveReversalTotal($order_id, $total_cents);
+
+        $order                      = wc_get_order($order_id);
+        $note                       = __('Payment reversal', 'paynet-easy-gateway') . ': '
+                                    . number_format($cents / 100, 2, '.', '') . ' ' . $order->get_currency();
+
+        if($refund instanceof \WC_Order_Refund && $amount === $cents)
+        {
+            $order->add_order_note($note);
+            return;
+        }
+
+        $order->add_order_note
+        (
+            $note . '. ' . __('The refund is not recorded in the order in full: check the refunds of the order.', 'paynet-easy-gateway')
+        );
+
+        // The whole order is refunded by the gateway
+        if($total_cents >= (int) round((float) $order->get_total() * 100) && !$order->has_status('refunded'))
         {
             $order->update_status('refunded', __('Payment reversal', 'paynet-easy-gateway'));
         }
     }
-    
+
+    /**
+     * @param Transaction $transaction
+     * @param Response    $response
+     *
+     * @return bool
+     */
+    public function isReversalConfirmed(Transaction $transaction, Response $response)
+    {
+        $total                      = self::reversalTotalCents($response);
+
+        // Only a refund request of the shop that is in progress can be confirmed
+        if($this->refund_expected === null)
+        {
+            return false;
+        }
+
+        // After a request without an answer only the exact total shows this refund
+        if($this->refund_no_answer)
+        {
+            return $total !== null && $total === $this->refund_expected;
+        }
+
+        if($total !== null)
+        {
+            return $total >= $this->refund_expected;
+        }
+
+        // The answer is about the request of this refund
+        $serial                     = isset($response['by-request-sn']) && is_scalar($response['by-request-sn'])
+                                    ? trim((string) $response['by-request-sn']) : '';
+
+        if($serial !== '' && $this->refund_serial !== '')
+        {
+            return $serial === $this->refund_serial;
+        }
+
+        // Without the total: only the first refund of the order cannot be taken for an earlier one
+        return $this->refund_first;
+    }
+
     /**
      * A refund recorded in WooCommerce while its result was not known is declined
      * by the gateway: the refund is removed from the order.
@@ -1551,12 +2306,14 @@ class WCIntegration                 implements IntegrationInterface
         foreach ($properties as $property)
         {
             // Card data comes only with the checkout form (POST), never from the URL or cookies
-            if(empty($_POST[$property]) || !is_scalar($_POST[$property]))
+            $value                  = isset($_POST[$property]) ? wp_unslash($_POST[$property]) : null;
+
+            if(empty($value) || !is_scalar($value))
             {
                 throw new \Exception('Error: '.$property.' is undefined');
             }
             
-            $data[$property]        = self::normalizeCardField($property, $_POST[$property]);
+            $data[$property]        = self::normalizeCardField($property, $value);
         }
         
         return $data;

@@ -89,6 +89,20 @@ class Transaction          extends PaymentTransaction
     protected $statusResponse;
 
     /**
+     * Unix time when the transaction was stored
+     *
+     * @var int|null
+     */
+    protected $createdAt;
+
+    /**
+     * Address of the payment form opened earlier for this transaction
+     *
+     * @var string|null
+     */
+    protected $formUrl;
+
+    /**
      * Transaction constructor.
      *
      * @param   IntegrationInterface      $integrator
@@ -286,6 +300,52 @@ class Transaction          extends PaymentTransaction
     }
 
     /**
+     * @return int|null
+     */
+    public function getCreatedAt()
+    {
+        return $this->createdAt;
+    }
+
+    /**
+     * @param int|null $createdAt
+     *
+     * @return $this
+     */
+    public function setCreatedAt($createdAt)
+    {
+        $this->createdAt            = $createdAt;
+
+        return $this;
+    }
+
+    /**
+     * @param string|null $formUrl
+     *
+     * @return $this
+     */
+    public function setFormUrl($formUrl)
+    {
+        $this->formUrl              = $formUrl;
+
+        return $this;
+    }
+
+    /**
+     * TRUE for a direct sale that was sent and got no answer: it has no
+     * gateway id and waits for the callback
+     *
+     * @return bool
+     */
+    public function isWithoutAnswer()
+    {
+        return $this->transactionType === self::SALE
+            && $this->isInlineIntegration()
+            && $this->state === self::STATE_PROCESSING
+            && ($this->getPayment() === null || empty($this->getPayment()->getPaynetId()));
+    }
+
+    /**
      * @return Transaction
      */
     public function getParentTransaction()
@@ -345,7 +405,7 @@ class Transaction          extends PaymentTransaction
             return $this->response->getRedirectUrl();
         }
         
-        return null;
+        return $this->formUrl;
     }
 
     /**

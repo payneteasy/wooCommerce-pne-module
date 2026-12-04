@@ -239,7 +239,7 @@ class PaymentProcessor
         catch (Exception $e)
         {
             $paymentTransaction->setStatus(PaymentTransaction::STATUS_PROCESSING);
-            throw new ValidationException('Payment status was not confirmed by the gateway: ' . $e->getMessage());
+            throw new ValidationException('Payment status was not confirmed by the gateway: ' . $e->getMessage(), 0, $e);
         }
 
         $failed = array();

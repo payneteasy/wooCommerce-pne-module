@@ -319,3 +319,51 @@ msgstr "Страница будет автоматически обновлен�
 #: templates/progress.php:124
 msgid "Update"
 msgstr "Обновить"
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "The payment could not be started. Please try again later or choose another payment method."
+msgstr "Не удалось начать оплату. Попробуйте позже или выберите другой способ оплаты."
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "The payment was declined. Please try again or choose another payment method."
+msgstr "Платёж отклонён. Попробуйте ещё раз или выберите другой способ оплаты."
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "The payment is being processed. This page will refresh automatically; please do not pay for the order again."
+msgstr "Платёж обрабатывается. Страница обновится сама; не оплачивайте заказ повторно."
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "The payment result is not known yet. Please do not pay for the order again: the shop will check the payment and contact you."
+msgstr "Результат оплаты пока неизвестен. Не оплачивайте заказ повторно: магазин проверит платёж и свяжется с вами."
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "Please check your phone number and address and try again."
+msgstr "Проверьте телефон и адрес и попробуйте ещё раз."
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "The result of the earlier payment attempt was not received. Check the PaynetEasy account before the order is paid again."
+msgstr "Результат прежней попытки оплаты не получен. Перед повторной оплатой заказа проверьте кабинет PaynetEasy."
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "but the order is already paid by another payment: check the PaynetEasy account and refund this payment there"
+msgstr "но заказ уже оплачен другим платежом: проверьте кабинет PaynetEasy и верните этот платёж там"
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "The result of the refund is not known: the payment gateway did not answer. Check the PaynetEasy account before refunding again."
+msgstr "Результат возврата неизвестен: платёжный шлюз не ответил. Перед повторным возвратом проверьте кабинет PaynetEasy."
+
+#: PaynetEasy/WoocommerceGateway/Gateway.php
+msgid "The refund was not made: the request was not sent to the payment gateway or the gateway refused it. See the order notes for details."
+msgstr "Возврат не выполнен: запрос не был отправлен на платёжный шлюз или шлюз ответил отказом. Подробности в заметках заказа."
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "The refund was not made"
+msgstr "Возврат не выполнен"
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "The refund was approved by the payment gateway"
+msgstr "Возврат одобрен платёжным шлюзом"
+
+#: PaynetEasy/WoocommerceGateway/WCIntegration.php
+msgid "The refund is not recorded in the order in full: check the refunds of the order."
+msgstr "Возврат записан в заказ не полностью: проверьте возвраты заказа."

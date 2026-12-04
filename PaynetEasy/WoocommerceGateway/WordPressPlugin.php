@@ -5,6 +5,12 @@ use PaynetEasy\PaynetEasyApi\Transport\Response;
 
 class WordPressPlugin
 {
+    /**
+     * Version of the transactions table and the option that stores it
+     */
+    const DB_VERSION                = '2';
+    const DB_VERSION_OPTION         = 'payneteasy_db_version';
+
     public static function get_table()
     {
         global $wpdb;
@@ -30,7 +36,7 @@ class WordPressPlugin
   `paynet_order_id` bigint(20) unsigned NOT NULL DEFAULT '0' COMMENT 'Order id assigned to the order by PaynetEasy',
   `mode` enum('production','sandbox') NOT NULL DEFAULT 'production',
   `operation` varchar(255) NOT NULL DEFAULT '',
-  `transaction_type` enum('sale','reversal','capture','preauth','return') NOT NULL DEFAULT 'sale' COMMENT 'Transaction type',
+  `transaction_type` enum('sale','reversal','capture','preauth','return','chargeback') NOT NULL DEFAULT 'sale' COMMENT 'Transaction type',
   `integration_method` enum('inline','form') NOT NULL DEFAULT 'inline' COMMENT 'The method to show card form',
   `payment_method` varchar(32) NOT NULL DEFAULT '',
   `state` enum('new','processing','done') NOT NULL DEFAULT 'new' COMMENT 'State of transaction',
@@ -131,7 +137,64 @@ class WordPressPlugin
 
     public function on_plugins_loaded()
     {
+        self::upgrade_schema();
+    }
 
+    /**
+     * Brings the transactions table of an earlier plugin version up to date.
+     * Runs once per table version; a failed update is tried again an hour later.
+     */
+    public static function upgrade_schema()
+    {
+        global $wpdb;
+
+        if((string) get_option(self::DB_VERSION_OPTION) === self::DB_VERSION || get_transient(self::DB_VERSION_OPTION.'_wait'))
+        {
+            return;
+        }
+
+        $table                      = self::get_table();
+        $done                       = false;
+        $suppress                   = $wpdb->suppress_errors(true);
+
+        try
+        {
+            $column                 = $wpdb->get_row("SHOW COLUMNS FROM `$table` LIKE 'transaction_type'", ARRAY_A);
+
+            if(empty($column['Type']))
+            {
+                // No table yet: it is created by the activation
+                $done               = false;
+            }
+            elseif(stripos($column['Type'], "'chargeback'") !== false)
+            {
+                $done               = true;
+            }
+            else
+            {
+                // Version 2: the transaction type "chargeback"
+                $done               = false !== $wpdb->query
+                (
+                    "ALTER TABLE `$table` MODIFY `transaction_type`"
+                    ." enum('sale','reversal','capture','preauth','return','chargeback') NOT NULL DEFAULT 'sale' COMMENT 'Transaction type'"
+                );
+            }
+        }
+        catch (\Throwable $exception)
+        {
+            $done                   = false;
+        }
+
+        $wpdb->suppress_errors($suppress);
+
+        if($done)
+        {
+            update_option(self::DB_VERSION_OPTION, self::DB_VERSION);
+        }
+        else
+        {
+            set_transient(self::DB_VERSION_OPTION.'_wait', 1, HOUR_IN_SECONDS);
+        }
     }
 
     /**
@@ -181,12 +244,18 @@ class WordPressPlugin
         $table_name                 = self::get_table();
 
         if($wpdb->get_var("SHOW TABLES LIKE '$table_name'") === $table_name) {
+            delete_transient(self::DB_VERSION_OPTION.'_wait');
+            self::upgrade_schema();
             return;
         }
 
         require_once ABSPATH . 'wp-admin/includes/upgrade.php';
 
         dbDelta(self::get_schema());
+
+        if($wpdb->get_var("SHOW TABLES LIKE '$table_name'") === $table_name) {
+            update_option(self::DB_VERSION_OPTION, self::DB_VERSION);
+        }
 
         return;
     }
@@ -210,6 +279,8 @@ class WordPressPlugin
         global $wpdb;
 
         $wpdb->query('DROP TABLE IF EXISTS '.self::get_table());
+
+        delete_option(self::DB_VERSION_OPTION);
     }
 
     public function on_parse_request($bool, \WP $wp)
@@ -230,7 +301,6 @@ class WordPressPlugin
     /**
      * @param $template
      * @return string
-     * @throws \Exception
      */
     public function on_template_include($template)
     {
@@ -239,43 +309,91 @@ class WordPressPlugin
             return $template;
         }
 
-        $gateway                    = new Gateway();
-        $transaction                = $gateway->handle_progress();
-        $redirect                   = null;
+        $gateway                    = null;
 
-        // No payment in progress for this customer: show the page as usual
-        if($transaction === null)
+        try
         {
-            return $template;
-        }
+            $gateway                = new Gateway();
+            $transaction            = $gateway->handle_progress();
+            $redirect               = null;
 
-        // If transaction is done
-        if(false === $transaction->isProcessing() || $transaction->isRedirect())
-        {
-            $redirect               = $gateway->define_redirect_for_transaction($transaction);
-
-            if($redirect !== null)
+            // No payment in progress for this customer: show the page as usual
+            if($transaction === null)
             {
-                wp_redirect($redirect);
+                return $template;
             }
 
-            return $template;
+            // A sale without an answer waits for the callback: nothing to ask the gateway about
+            if($transaction->isWithoutAnswer())
+            {
+                return $this->message_template(WCIntegration::TEXT_UNKNOWN, false);
+            }
+
+            // If transaction is done
+            if(false === $transaction->isProcessing() || $transaction->isRedirect())
+            {
+                $redirect           = $gateway->define_redirect_for_transaction($transaction);
+
+                if($transaction->isDeclined() || $transaction->isError())
+                {
+                    $gateway->add_customer_notice(WCIntegration::TEXT_DECLINED);
+                }
+
+                if($redirect !== null)
+                {
+                    wp_redirect($redirect);
+                }
+
+                return $template;
+            }
+
+            // Show HTML for 3D if needed
+            if(!empty($transaction->getHtml()))
+            {
+                // reset any WP posts
+                unset($GLOBALS['post']);
+
+                set_query_var('payneteasy_transaction', $transaction);
+
+                return $this->plugin_dir.'/templates/show_html.php';
+            }
+        }
+        catch (\Throwable $exception)
+        {
+            // The customer gets a page of the shop with a fixed text, not a server error
+            if($gateway !== null)
+            {
+                $gateway->log_failure('Progress page', $exception);
+            }
+
+            return $this->message_template(WCIntegration::TEXT_UNKNOWN, false);
         }
 
+        return $this->message_template(WCIntegration::TEXT_PROCESSING, true);
+    }
+
+    /**
+     * The progress page with one of the fixed texts for the customer
+     *
+     * @param string $text  One of the WCIntegration::TEXT_* constants
+     * @param bool   $wait  TRUE if the page reloads itself to ask for the result
+     *
+     * @return string
+     */
+    protected function message_template($text, $wait)
+    {
         // reset any WP posts
         unset($GLOBALS['post']);
 
-        set_query_var('payneteasy_transaction', $transaction);
+        set_query_var('payneteasy_text', WCIntegration::customerText($text));
+        set_query_var('payneteasy_wait', $wait ? 1 : 0);
 
-        // Show HTML for 3D if needed
-        if(!empty($transaction->getHtml()))
+        if($wait)
         {
-            return $this->plugin_dir.'/templates/show_html.php';
+            // including jquery
+            wp_enqueue_script('jquery');
         }
 
-        // including jquery
-        wp_enqueue_script('jquery');
-        // return progress template
         return $this->plugin_dir.'/templates/progress.php';
     }
 

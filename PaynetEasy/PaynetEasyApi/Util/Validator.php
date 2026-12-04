@@ -209,6 +209,12 @@ class Validator
 
     static protected function validateByRegExp($value, $regExp, $failOnError = true)
     {
+        // A value that is not valid UTF-8 is checked by the same rule in bytes
+        if (is_string($value) && @preg_match('//u', $value) !== 1)
+        {
+            $regExp = static::withoutUnicodeFlag($regExp);
+        }
+
         // Arrays and objects never match a rule
         $valid = !is_scalar($value) ? false : filter_var($value, FILTER_VALIDATE_REGEXP,
                             array('options' => array('regexp' => $regExp)));
@@ -225,5 +231,27 @@ class Validator
         {
             return false;
         }
+    }
+
+    /**
+     * Regular expression without the "u" modifier
+     *
+     * @param       string      $regExp
+     *
+     * @return      string
+     */
+    static protected function withoutUnicodeFlag($regExp)
+    {
+        $regExp     = (string) $regExp;
+        $closing    = array('(' => ')', '[' => ']', '{' => '}', '<' => '>');
+        $delimiter  = substr(ltrim($regExp), 0, 1);
+        $position   = strrpos($regExp, isset($closing[$delimiter]) ? $closing[$delimiter] : $delimiter);
+
+        if ($delimiter === '' || $position === false)
+        {
+            return $regExp;
+        }
+
+        return substr($regExp, 0, $position + 1) . str_replace('u', '', substr($regExp, $position + 1));
     }
 }

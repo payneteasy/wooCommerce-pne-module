@@ -3,6 +3,9 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit; // Exit if accessed directly
 }
 
+$payneteasy_text                    = (string) get_query_var('payneteasy_text');
+$payneteasy_wait                    = !empty(get_query_var('payneteasy_wait'));
+
 get_header();
 ?>
 
@@ -87,6 +90,7 @@ get_header();
       }
     }
   </style>
+<?php if($payneteasy_wait): ?>
   <script>
 
       jQuery(document).ready(function () {
@@ -110,19 +114,22 @@ get_header();
           }, 1000);
       });
   </script>
+<?php endif; ?>
 
 
   <div class="payneteasy-container">
 
-    <h1><?=__('Progress Title', 'paynet-easy-gateway')?></h1>
-    <p><?=__('Progress message', 'paynet-easy-gateway')?></p>
+    <h1><?=esc_html__('Progress Title', 'paynet-easy-gateway')?></h1>
+    <p><?=esc_html($payneteasy_text)?></p>
 
+<?php if($payneteasy_wait): ?>
     <form action="#" method="post">
       <div class="payneteasy-progress animate">
         <span id="payneteasy-progress" style="width: 1%"><span class="progress-label">&nbsp;</span></span>
       </div>
-      <input type="submit" value="<?=__('Update', 'paynet-easy-gateway')?>" />
+      <input type="submit" value="<?=esc_attr__('Update', 'paynet-easy-gateway')?>" />
     </form>
+<?php endif; ?>
 
   </div>
 

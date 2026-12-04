@@ -30,8 +30,7 @@ abstract class AbstractCallback implements CallbackInterface
         PaymentTransaction::STATUS_APPROVED,
         PaymentTransaction::STATUS_DECLINED,
         PaymentTransaction::STATUS_FILTERED,
-        PaymentTransaction::STATUS_ERROR,
-        PaymentTransaction::STATUS_PROCESSING
+        PaymentTransaction::STATUS_ERROR
     );
 
     /**
@@ -65,19 +64,8 @@ abstract class AbstractCallback implements CallbackInterface
      */
     public function processCallback(PaymentTransaction $paymentTransaction, CallbackResponse $callbackResponse)
     {
-        try
-        {
-            $this->validateCallback($paymentTransaction, $callbackResponse);
-        }
-        catch (Exception $e)
-        {
-            $paymentTransaction
-                ->addError($e)
-                ->setStatus(PaymentTransaction::STATUS_ERROR)
-            ;
-
-            throw $e;
-        }
+        // A callback that did not pass the checks does not change the transaction
+        $this->validateCallback($paymentTransaction, $callbackResponse);
 
         $this->updatePaymentTransaction($paymentTransaction, $callbackResponse);
 
@@ -134,6 +122,7 @@ abstract class AbstractCallback implements CallbackInterface
     {
         $this->validateQueryConfig($paymentTransaction);
         $this->validateSignature($paymentTransaction, $callbackResponse);
+        $this->validateFieldAliases($callbackResponse);
 
         if (!in_array($callbackResponse->getStatus(), static::$allowedStatuses))
         {
@@ -180,6 +169,50 @@ abstract class AbstractCallback implements CallbackInterface
         if (!empty($errorMessage))
         {
             throw new ValidationException($errorMessage);
+        }
+    }
+
+    /**
+     * The gateway sends the same id under different field names, depending on
+     * the callback kind. When several of them are present, they must be equal:
+     * the control code and the field checks must read the same value.
+     *
+     * @param       CallbackResponse        $callbackResponse       Callback from PaynetEasy
+     *
+     * @throws      ValidationException                             The names of one id have different values
+     */
+    protected function validateFieldAliases(CallbackResponse $callbackResponse)
+    {
+        $aliasGroups = array
+        (
+            array('merchant-order-id', 'client_orderid', 'merchant_order'),
+            array('orderid', 'paynet-order-id'),
+            array('control', 'merchant_control'),
+            array('status')
+        );
+
+        foreach ($aliasGroups as $aliases)
+        {
+            $values = array();
+
+            foreach ($aliases as $alias)
+            {
+                if (isset($callbackResponse[$alias]))
+                {
+                    if (!is_scalar($callbackResponse[$alias]))
+                    {
+                        throw new ValidationException("CallbackResponse field '{$alias}' is not a string");
+                    }
+
+                    $values[(string) $callbackResponse[$alias]] = true;
+                }
+            }
+
+            if (count($values) > 1)
+            {
+                throw new ValidationException("CallbackResponse fields '" . implode("', '", $aliases) .
+                                              "' have different values");
+            }
         }
     }
 

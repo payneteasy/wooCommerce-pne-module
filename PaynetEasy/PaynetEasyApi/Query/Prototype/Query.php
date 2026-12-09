@@ -84,10 +84,15 @@ abstract class Query implements QueryInterface
         }
         catch (Exception $e)
         {
-            $paymentTransaction
-                ->addError($e)
-                ->setStatus(PaymentTransaction::STATUS_ERROR)
-            ;
+            // Only a new transaction gets the status "error": a refused check does not
+            // change an approved or processing transaction (e.g. a repeated click on "Pay")
+            if ($paymentTransaction->isNew())
+            {
+                $paymentTransaction
+                    ->addError($e)
+                    ->setStatus(PaymentTransaction::STATUS_ERROR)
+                ;
+            }
 
             throw $e;
         }
@@ -374,12 +379,12 @@ abstract class Query implements QueryInterface
     {
         $queryConfig = $paymentTransaction->getQueryConfig();
 
-        if(strlen($queryConfig->getSigningKey()) === 0)
+        if(strlen((string) $queryConfig->getSigningKey()) === 0)
         {
             throw new ValidationException("Property 'signingKey' does not defined in PaymentTransaction property 'queryConfig'");
         }
 
-        if (strlen($queryConfig->getEndPoint()) == 0 && strlen($queryConfig->getEndPointGroup()) === 0)
+        if (strlen((string) $queryConfig->getEndPoint()) == 0 && strlen((string) $queryConfig->getEndPointGroup()) === 0)
         {
             throw new ValidationException(
                 "Properties 'endPont' and 'endPointGroup' do not defined in " .
@@ -387,7 +392,7 @@ abstract class Query implements QueryInterface
             );
         }
 
-        if (strlen($queryConfig->getEndPoint()) > 0 && strlen($queryConfig->getEndPointGroup()) > 0)
+        if (strlen((string) $queryConfig->getEndPoint()) > 0 && strlen((string) $queryConfig->getEndPointGroup()) > 0)
         {
             throw new ValidationException(
                 "Property 'endPont' was set and property 'endPointGroup' was set in " .
@@ -428,7 +433,7 @@ abstract class Query implements QueryInterface
     {
         $responsePaynetId = $response->getPaymentPaynetId();
 
-        if(strlen($responsePaynetId) > 0)
+        if(strlen((string) $responsePaynetId) > 0)
         {
             $paymentTransaction
                 ->getPayment()

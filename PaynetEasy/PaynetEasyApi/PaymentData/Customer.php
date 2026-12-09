@@ -198,7 +198,6 @@ class Customer extends Data
     {
         return $this->ssn;
     }
-
     /**
      * @return string
      */

@@ -23,6 +23,11 @@ class Validator
     const URL   = 'url';
 
     /**
+     * Validate value as URL with https scheme
+     */
+    const HTTPS_URL = 'https_url';
+
+    /**
      * Validate value as month
      */
     const MONTH = 'month';
@@ -96,14 +101,14 @@ class Validator
      * Validate value as long string
      */
     const LONG_STRING   = 'long_string';
-    
+
     /**
-     * Validate value as dpn string
+     * Validate value as a long description (up to 65000 characters)
      */
     const DPN_STRING    = 'dpn_string';
-    
+
     /**
-     *
+     * Validate value as a string of any length that is not empty
      */
     const BIG_STRING    = 'big_string';
 
@@ -114,20 +119,22 @@ class Validator
      */
     static protected $ruleRegExps = array
     (
-        self::PHONE                 => '#^[0-9\-\+\(\)\s]{6,15}$#iu',
-        self::AMOUNT                => '#^[0-9\.]{1,11}$#i',
-        self::CURRENCY              => '#^[A-Z]{1,3}$#i',
-        self::CVV2                  => '#^[\S\s]{3,4}$#iu',
-        self::ZIP_CODE              => '#^[\S\s]{1,10}$#iu',
-        self::YEAR                  => '#^[0-9]{1,2}$#i',
-        self::DATE                  => '#^[0-9]{8}$#i',
-        self::SSN                   => '#^[0-9]{1,4}$#i',
-        self::CREDIT_CARD_NUMBER    => '#^[0-9]{1,20}$#i',
-        self::ID                    => '#^[\S\s]{1,20}$#iu',
-        self::MEDIUM_STRING         => '#^[\S\s]{1,50}$#iu',
-        self::LONG_STRING           => '#^[\S\s]{1,128}$#iu',
-        self::DPN_STRING            => '#^[\S\s]{1,65000}$#iu',
-        self::BIG_STRING            => '#^[\S\s]+$#i'
+        // The lengths are counted in characters (u): a Cyrillic letter is one character
+        // D: the end of the value is the end of the string (no trailing line break)
+        self::PHONE                 => '#^[0-9\-\+\(\)\s]{6,15}$#iuD',
+        self::AMOUNT                => '#^(?=.{1,11}$)[0-9]+(?:\.[0-9]+)?$#iD',
+        self::CURRENCY              => '#^[A-Z]{1,3}$#iD',
+        self::CVV2                  => '#^[\S\s]{3,4}$#iuD',
+        self::ZIP_CODE              => '#^[\S\s]{1,10}$#iuD',
+        self::YEAR                  => '#^[0-9]{1,2}$#iD',
+        self::DATE                  => '#^[0-9]{6}$#iD',
+        self::SSN                   => '#^[0-9]{1,4}$#iD',
+        self::CREDIT_CARD_NUMBER    => '#^[0-9]{1,20}$#iD',
+        self::ID                    => '#^[\S\s]{1,20}$#iuD',
+        self::MEDIUM_STRING         => '#^[\S\s]{1,50}$#iuD',
+        self::LONG_STRING           => '#^[\S\s]{1,128}$#iuD',
+        self::DPN_STRING            => '#^[\S\s]{1,65000}$#iuD',
+        self::BIG_STRING            => '#^[\S\s]+$#iD'
     );
 
     /**
@@ -163,21 +170,25 @@ class Validator
                 $valid = filter_var($value, FILTER_VALIDATE_URL);
                 break;
             }
+            case self::HTTPS_URL:
+            {
+                $valid = filter_var($value, FILTER_VALIDATE_URL) !== false &&
+                         strtolower((string) parse_url($value, PHP_URL_SCHEME)) === 'https';
+                break;
+            }
             case self::MONTH:
             {
-                // Strict comparison: a number of one or two digits only
-                $valid = is_scalar($value) && preg_match('/^[0-9]{1,2}$/', (string) $value)
-                         && in_array((int) $value, range(1, 12), true);
+                $valid = is_scalar($value) && preg_match('/^(?:0?[1-9]|1[0-2])$/D', (string) $value) === 1;
                 break;
             }
             case self::COUNTRY:
             {
-                $valid = RegionFinder::hasCountryByCode($value);
+                $valid = is_scalar($value) && RegionFinder::hasCountryByCode((string) $value);
                 break;
             }
             case self::STATE:
             {
-                $valid = RegionFinder::hasStateByCode($value);
+                $valid = is_scalar($value) && RegionFinder::hasStateByCode((string) $value);
                 break;
             }
             default:
@@ -234,9 +245,9 @@ class Validator
     }
 
     /**
-     * Regular expression without the "u" modifier
+     * Removes the u modifier from a regular expression
      *
-     * @param       string      $regExp
+     * @param       string      $regExp     Regular expression with delimiters and modifiers
      *
      * @return      string
      */

@@ -13,15 +13,15 @@ use PaynetEasy\PaynetEasyApi\Transport\Response;
 class CallbackResponse extends Response
 {
     /**
-     * Return TRUE if callback is REVERSAL or CHARGEBACK
+     * Return TRUE if the callback is a reversal or a chargeback
      *
-     * @return bool
+     * @return      bool
      */
     public function isReversal()
     {
-        return in_array($this->getType(), [PaymentTransaction::REVERSAL, PaymentTransaction::CHARGEBACK]);
+        return in_array($this->getType(), array(PaymentTransaction::REVERSAL, PaymentTransaction::CHARGEBACK), true);
     }
-    
+
     /**
      * Get payment amount
      *

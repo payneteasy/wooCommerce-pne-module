@@ -675,7 +675,8 @@ class PaymentStrategy
         {
             $this->integration->debug($this->orderId.": Update status for transaction {$this->transaction->getTransactionId()}");
             $this->statusQuery  = true;
-            $this->response     = $paymentProcessor->executeQuery('status', $this->transaction);
+            // The status of a refund is the answer about a reversal, not about a payment
+            $this->response     = $paymentProcessor->executeQuery($this->transaction->isReversal() ? 'reversal-status' : 'status', $this->transaction);
         }
         elseif ($this->transaction->isReversal())
         {
@@ -979,7 +980,8 @@ class PaymentStrategy
             $probe->setOperation(Transaction::REVERSAL);
             $probe->setPayment(new Payment(['client_id' => $orderId, 'paynet_id' => $paynetId]));
 
-            $response               = $paymentProcessor->executeQuery('status', $probe);
+            // The answer may be a reversal or a chargeback of the sale: it is not a payment result
+            $response               = $paymentProcessor->executeQuery('reversal-status', $probe);
 
             if($response === null)
             {
@@ -1128,6 +1130,14 @@ class PaymentStrategy
     protected function createPaymentProcessor()
     {
         $payment_processor          = new PaymentProcessor();
+
+        // The shop loads the transaction of a callback or a return without the amount and
+        // checks the paid amount against the sale it stored itself; an error callback ends
+        // with an exception that the strategy handles; a customer may return while the
+        // payment is still processing, the strategy keeps such an order waiting
+        $payment_processor->setPaymentAmountRequired(false)
+                          ->setErrorCallbackThrows(true)
+                          ->setCustomerReturnProcessingAllowed(true);
 
         // Keeps the gateway answer: an exception does not carry it
         $payment_processor->setHandler(PaymentProcessor::HANDLER_SAVE_CHANGES, function($transaction, $response = null)

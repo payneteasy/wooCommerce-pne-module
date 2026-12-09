@@ -19,12 +19,10 @@ class GatewayClient implements GatewayClientInterface
         CURLOPT_HEADER         => 0,
         CURLOPT_USERAGENT      => 'PaynetEasy-Client/1.0',
         CURLOPT_SSL_VERIFYHOST => 2,
-        CURLOPT_SSL_VERIFYPEER => 1,
-        CURLOPT_PROTOCOLS      => CURLPROTO_HTTPS,
+        CURLOPT_SSL_VERIFYPEER => true,
         CURLOPT_CONNECTTIMEOUT => 10,
         CURLOPT_TIMEOUT        => 60,
         CURLOPT_POST           => 1,
-        CURLOPT_SSLVERSION     => 6,
         CURLOPT_RETURNTRANSFER => 1
     );
 
@@ -54,6 +52,13 @@ class GatewayClient implements GatewayClientInterface
         $curl = curl_init($this->getUrl($request));
 
         curl_setopt_array($curl, $this->curlOptions);
+
+        // Allow only HTTPS, so the request can never fall back to a plaintext protocol
+        if (defined('CURLOPT_PROTOCOLS') && defined('CURLPROTO_HTTPS'))
+        {
+            curl_setopt($curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+        }
+
         curl_setopt($curl, CURLOPT_POSTFIELDS, http_build_query($request->getRequestFields()));
 
         $response = curl_exec($curl);
@@ -69,11 +74,16 @@ class GatewayClient implements GatewayClientInterface
             $error_message  = "Error occurred. HTTP code: '{$error_code}'";
         }
 
-        // The connection (TLS included) was ready for the request, or request data was sent
-        $connected = curl_getinfo($curl, CURLINFO_PRETRANSFER_TIME) > 0
+        // The TLS connection was established (the request could have been read by the gateway),
+        // or request data was sent. CURLINFO_PRETRANSFER_TIME is not used: curl 8 reports a
+        // time for failed name resolution and refused connections too
+        $connected = curl_getinfo($curl, CURLINFO_APPCONNECT_TIME) > 0
                   || curl_getinfo($curl, CURLINFO_REQUEST_SIZE) > 0;
 
-        curl_close($curl);
+        if (PHP_VERSION_ID < 80000)
+        {
+            curl_close($curl); // no effect since PHP 8.0, deprecated in PHP 8.5
+        }
 
         if (!empty($error_message))
         {
@@ -107,6 +117,11 @@ class GatewayClient implements GatewayClientInterface
 
         parse_str($response, $responseFields);
 
+        // The gateway separates fields with "\n&", so every value ends with a line break
+        $responseFields = array_map(function ($value) {
+            return is_string($value) ? trim($value) : $value;
+        }, $responseFields);
+
         return new Response($responseFields);
     }
 
@@ -121,17 +136,17 @@ class GatewayClient implements GatewayClientInterface
     {
         $validationErrors = array();
 
-        if (strlen($request->getApiMethod()) == 0)
+        if (strlen((string) $request->getApiMethod()) == 0)
         {
             $validationErrors[] = 'Request api method is empty';
         }
 
-        if (strlen($request->getEndPoint()) == 0 && strlen($request->getEndPointGroup()) === 0)
+        if (strlen((string) $request->getEndPoint()) == 0 && strlen((string) $request->getEndPointGroup()) === 0)
         {
             $validationErrors[] = 'Request end point is empty and request end point group is empty. Set one of them.';
         }
 
-        if (strlen($request->getEndPoint()) > 0 && strlen($request->getEndPointGroup()) > 0)
+        if (strlen((string) $request->getEndPoint()) > 0 && strlen((string) $request->getEndPointGroup()) > 0)
         {
             $validationErrors[] = 'Request end point was set and request end point group was set. Set only one of them.';
         }
@@ -141,9 +156,9 @@ class GatewayClient implements GatewayClientInterface
             $validationErrors[] = 'Request data is empty';
         }
 
-        if (!Validator::validateByRule($request->getGatewayUrl(), Validator::URL, false))
+        if (!Validator::validateByRule($request->getGatewayUrl(), Validator::HTTPS_URL, false))
         {
-            $validationErrors[] = 'Gateway url does not valid in Request';
+            $validationErrors[] = 'Gateway url does not valid in Request (only https:// urls are allowed)';
         }
 
         if (!empty($validationErrors))
@@ -171,7 +186,7 @@ class GatewayClient implements GatewayClientInterface
             $apiMethod = $request->getApiMethod();
         }
 
-        if (strlen($request->getEndPointGroup()) > 0)
+        if (strlen((string) $request->getEndPointGroup()) > 0)
         {
             $endPoint = "group/{$request->getEndPointGroup()}";
         }

@@ -9,6 +9,17 @@ namespace PaynetEasy\PaynetEasyApi\PaymentData;
 class CreditCard extends Data
 {
     /**
+     * {@inheritdoc}
+     *
+     * The card number and the CVV are never stored: a serialized transaction
+     * (session, database) keeps the other card data only
+     */
+    protected function getSensitiveProperties()
+    {
+        return array('creditCardNumber', 'cvv2');
+    }
+
+    /**
      * CreditCard CVV2
      *
      * @var integer

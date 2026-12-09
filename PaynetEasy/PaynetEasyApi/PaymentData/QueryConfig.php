@@ -106,7 +106,7 @@ class QueryConfig extends Data
      */
     public function setEndPoint($endPoint)
     {
-        if (strlen($this->getEndPointGroup()) > 0)
+        if (strlen((string) $this->getEndPointGroup()) > 0)
         {
             throw new RuntimeException(
                 "End point group has been already set. You can set either end point or end point group."
@@ -140,25 +140,23 @@ class QueryConfig extends Data
     }
 
     /**
-     * Get merchant end point group
+     * Set merchant end point group
      *
-     * @param $endPointGroup
+     * @param       integer     $endPointGroup      Merchant end point group
      *
-     * @return      int
+     * @return      self
      */
-    function setEndPointGroup($endPointGroup)
-    {
-        if (strlen($this->getEndPoint()) > 0)
+    public function setEndPointGroup($endPointGroup) {
+        if (strlen((string) $this->getEndPoint()) > 0)
         {
-            throw new RuntimeException
-            (
+            throw new RuntimeException(
                 "End point has been already set. You can set either end point or end point group."
             );
         }
 
         $this->endPointGroup = (int) $endPointGroup;
 
-        return $endPointGroup;
+        return $this;
     }
 
     /**
@@ -341,6 +339,8 @@ class QueryConfig extends Data
     public function setGatewayUrlProduction($gatewayUrl)
     {
         $this->gatewayUrlProduction = $gatewayUrl;
+
+        return $this;
     }
 
     /**

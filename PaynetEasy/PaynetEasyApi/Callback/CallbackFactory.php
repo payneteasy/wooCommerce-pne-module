@@ -2,7 +2,7 @@
 
 namespace PaynetEasy\PaynetEasyApi\Callback;
 
-use PaynetEasy\PaynetEasyApi\Util\MyString;
+use PaynetEasy\PaynetEasyApi\Util\StringHelper;
 use RuntimeException;
 
 class CallbackFactory implements CallbackFactoryInterface
@@ -15,8 +15,21 @@ class CallbackFactory implements CallbackFactoryInterface
     static protected $allowedPaynetEasyCallbackTypes = array
     (
         'sale',
+        'preauth',
+        'capture',
+        'transfer',
         'reversal',
         'chargeback'
+    );
+
+    /**
+     * Callback types, that have own callback class (<CamelizedType>Callback)
+     *
+     * @var array
+     */
+    static protected $allowedCallbackTypes = array
+    (
+        'customer_return'
     );
 
     /**
@@ -31,27 +44,25 @@ class CallbackFactory implements CallbackFactoryInterface
      */
     public function getCallback($callbackType)
     {
-        // Only known callback classes: the type comes from the request.
-        $knownCallbacks = array('customer_return', 'sale', 'reversal', 'chargeback');
+        $callbackClass  = __NAMESPACE__ . '\\' . StringHelper::camelize($callbackType) . 'Callback';
 
-        if (!in_array($callbackType, $knownCallbacks, true))
-        {
-            throw new RuntimeException("Unknown callback type");
-        }
-
-        $callbackClass  = __NAMESPACE__ . '\\'.MyString::camelize($callbackType).'Callback';
-
-        if (class_exists($callbackClass, true))
+        // Callback type comes from untrusted request data:
+        // never autoload a class for a type that is not explicitly allowed
+        if (    in_array($callbackType, static::$allowedCallbackTypes, true)
+            &&  class_exists($callbackClass, true))
         {
             return $this->instantiateCallback($callbackClass, $callbackType);
         }
 
-        if (in_array($callbackType, static::$allowedPaynetEasyCallbackTypes))
+        if (in_array($callbackType, static::$allowedPaynetEasyCallbackTypes, true))
         {
             return $this->instantiateCallback(__NAMESPACE__ . '\\PaynetEasyCallback', $callbackType);
         }
 
-        throw new RuntimeException("Unknown callback class '{$callbackClass}' for callback with type '{$callbackType}'");
+        // The type comes from an unsigned request: only a short safe part of it goes to the message
+        $shownType = substr(preg_replace('/[^\w.-]/', '', (string) $callbackType), 0, 32);
+
+        throw new RuntimeException("Unknown callback class for callback with type '{$shownType}'");
     }
 
     /**

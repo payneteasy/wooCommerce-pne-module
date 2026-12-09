@@ -69,11 +69,11 @@ class PaymentTransaction extends Data
     const PREAUTH           = 'preauth';
 
     /**
-     * integration method: inline form
+     * Integration method: the card form of the shop
      */
     const METHOD_INLINE     = 'inline';
     /**
-     * integration method: payneteasy form
+     * Integration method: the payment form of the gateway
      */
     const METHOD_FORM       = 'form';
 
@@ -240,7 +240,7 @@ class PaymentTransaction extends Data
     {
         return $this->status;
     }
-    
+
     /**
      * True, if payment transaction is new
      *

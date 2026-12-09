@@ -747,7 +747,9 @@ class WCIntegration                 implements IntegrationInterface
             'paynet_id'             => $sale_transaction->getPayment()->getPaynetId(),
             'comment'               => $reason,
             'amount'                => $amount ?? $this->defineOrderTotal($order),
-            'currency'              => strtoupper($order->get_currency())
+            'currency'              => strtoupper($order->get_currency()),
+            // A refund is requested for a paid payment (the return query checks it)
+            'status'                => Payment::STATUS_CAPTURE
         ];
         
         $transaction->setPayment(new Payment($data));

@@ -45,11 +45,11 @@ class SaleQuery extends PaymentQuery
         array('site_url',               'queryConfig.siteUrl',                  false,  Validator::URL),
         array('server_callback_url',    'queryConfig.callbackUrl',              false,  Validator::URL),
         array('merchant_data',          'payment.merchantData',                 false,  Validator::BIG_STRING),
-        // special
-        array('customer_accept_language', 'payment.customer.customerAcceptLanguage', false,  Validator::LONG_STRING),
-        array('customer_user_agent', 'payment.customer.customerUserAgent', false,  Validator::BIG_STRING),
-        array('customer_localtime', 'payment.customer.customerLocalTime', false,  Validator::LONG_STRING),
-        array('customer_screen_size', 'payment.customer.customerScreenSize', false,  Validator::LONG_STRING)
+        // browser data of the customer (3-D Secure 2)
+        array('customer_accept_language', 'payment.customer.customerAcceptLanguage', false,  Validator::DPN_STRING),
+        array('customer_user_agent',    'payment.customer.customerUserAgent',   false,  Validator::BIG_STRING),
+        array('customer_localtime',     'payment.customer.customerLocalTime',   false,  Validator::DPN_STRING),
+        array('customer_screen_size',   'payment.customer.customerScreenSize',  false,  Validator::DPN_STRING)
     );
 
     /**

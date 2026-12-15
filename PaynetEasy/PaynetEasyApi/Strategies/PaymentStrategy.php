@@ -93,6 +93,13 @@ class PaymentStrategy
     protected $statusQuery = false;
 
     /**
+     * TRUE if the last execute() failed while handling a callback signed by the gateway
+     *
+     * @var bool
+     */
+    protected $signedCallbackFailure = false;
+
+    /**
      * The last gateway answer seen by the payment processor
      *
      * @var Response|null
@@ -165,6 +172,17 @@ class PaymentStrategy
     }
     
     /**
+     * TRUE if the last execute() failed on a callback signed by the gateway for the
+     * order of the transaction: the callback was not handled and has to come again
+     *
+     * @return bool
+     */
+    public function isSignedCallbackFailure()
+    {
+        return $this->signedCallbackFailure;
+    }
+
+    /**
      * TRUE if the transaction already had its result before this request
      *
      * @return bool
@@ -191,6 +209,7 @@ class PaymentStrategy
     {
         $this->statusQuery          = false;
         $this->lastResponse         = null;
+        $this->signedCallbackFailure = false;
 
         try
         {
@@ -266,6 +285,10 @@ class PaymentStrategy
                 );
                 return;
             }
+
+            // Kept before the transaction is removed: a signed callback that could not be
+            // handled is answered so that the gateway sends it again
+            $this->signedCallbackFailure = $this->action === self::ACTION_CALLBACK && $this->isSignedReturn();
 
             $this->handleException($exception);
             // remove components

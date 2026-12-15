@@ -490,6 +490,7 @@ class WCIntegration                 implements IntegrationInterface
             // Not processed: the gateway repeats the callback
             $this->error($exception->getMessage());
             status_header(503);
+            header('Retry-After: 60');
             return -5;
         }
 
@@ -547,6 +548,7 @@ class WCIntegration                 implements IntegrationInterface
             {
                 $this->error($exception->getMessage());
                 status_header(503);
+                header('Retry-After: 60');
                 return -6;
             }
 
@@ -557,6 +559,49 @@ class WCIntegration                 implements IntegrationInterface
             {
                 $this->notice($exception->getMessage());
                 return -4;
+            }
+
+            // A callback signed by the gateway that could not be handled (the status
+            // answer does not confirm it yet, the gateway answered with an error,
+            // the database failed): only HTTP 200 stops the gateway, so it is answered
+            // with an error and the gateway sends it again
+            if($this->payment_strategy->isSignedCallbackFailure())
+            {
+                // The gateway answer that does not match the order (amount, currency, order
+                // or payment id) or a callback amount that differs from the sale is final:
+                // asking again does not change it. Only a status that is not approved yet
+                // (or any other failure) is worth a repeated callback.
+                $message            = $exception->getMessage();
+                $prefix             = 'Payment status was not confirmed by the gateway: ';
+                // The list of fields that did not match: the status among them means the gateway
+                // did not answer with an approval (an error answer, a page of a proxy) yet
+                $failed             = strpos($message, $prefix) === 0
+                                      ? array_map('trim', explode(',', substr($message, strlen($prefix))))
+                                      : [];
+                $final              = $exception instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException
+                                      && $exception->getPrevious() === null
+                                      && !in_array('status', $failed, true);
+
+                if(!$final)
+                {
+                    $this->error('Signed callback not processed, the gateway repeats it: '.$message);
+                    status_header(503);
+                    header('Retry-After: 60');
+                    return -7;
+                }
+
+                $this->error('Signed callback does not match the order, not applied: '.$message);
+                $order              = wc_get_order($this->defineRequestOrderId());
+                $note               = __('CALLBACK error: ', 'paynet-easy-gateway').$message;
+                $last               = empty($order) ? [] : wc_get_order_notes(['order_id' => $order->get_id(), 'limit' => 1]);
+
+                // The same request may come many times: the note is written once
+                if(!empty($order) && (empty($last) || strip_tags((string) $last[0]->content) !== strip_tags($note)))
+                {
+                    $order->add_order_note($note);
+                }
+
+                return -2;
             }
 
             if($transaction === null || empty($transaction->getOrderId()))

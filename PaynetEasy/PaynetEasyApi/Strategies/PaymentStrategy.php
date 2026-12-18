@@ -366,6 +366,12 @@ class PaymentStrategy
         // When transaction already exists return
         if($this->transaction !== null)
         {
+            // The progress page of a sale without an answer: the sale is looked up by the order number
+            if(!($this->callback instanceof CallbackResponse) && $this->transaction->isWithoutAnswer())
+            {
+                $this->lookupLostSale($this->transaction);
+            }
+
             return;
         }
         
@@ -401,6 +407,13 @@ class PaymentStrategy
                 'state'             => [Transaction::STATE_NEW, Transaction::STATE_PROCESSING],
             ]);
     
+            // A sale without an answer: the gateway is asked for it by the order number first;
+            // a sale found there is attached and its status is asked below as usual
+            if($this->transaction !== null && $this->transaction->isWithoutAnswer())
+            {
+                $this->lookupLostSale($this->transaction);
+            }
+
             // A sale without an answer keeps the order only for a limited time
             if($this->transaction !== null && $this->isUnknownResultExpired($this->transaction))
             {
@@ -450,6 +463,130 @@ class PaymentStrategy
         $this->integration->saveTransaction($transaction);
         $this->integration->debug($transaction->getOrderId().": Transaction {$transaction->getTransactionId()} got no result in time and is closed");
         $this->integration->onUnknownResultExpired($transaction);
+    }
+
+    /**
+     * Asks the gateway for the sale of the order by the order number (a status request without
+     * the paynet id) for a direct sale without an answer. Attaches the paynet id of a sale of this
+     * order that the shop does not know yet, of the amount and currency of the sale sent, a sale
+     * operation created around the time of the transaction. Any other answer changes nothing: the
+     * transaction waits as before. A transaction without its creation time (an older version) is
+     * never attached.
+     *
+     * @param Transaction $transaction
+     */
+    protected function lookupLostSale(Transaction $transaction)
+    {
+        $before                     = $transaction->getPayment();
+
+        try
+        {
+            $this->findLostSale($transaction);
+        }
+        catch (\Exception $exception)
+        {
+            // The sale stays without an answer: a failure here must not close it
+            $this->integration->error($transaction->getOrderId().': The sale found by the order number was not attached ('.get_class($exception).')');
+            $transaction->setPayment($before !== null ? $before : new Payment(['client_id' => $transaction->getOrderId()]));
+        }
+    }
+
+    /**
+     * @see lookupLostSale()
+     *
+     * @param Transaction $transaction
+     */
+    protected function findLostSale(Transaction $transaction)
+    {
+        $orderId                    = trim((string) $transaction->getOrderId());
+        $since                      = (int) $transaction->getCreatedAt();
+        $integration                = $this->integration;
+
+        if($orderId === '' || $since <= 0 || !method_exists($integration, 'getSaleTerms'))
+        {
+            return;
+        }
+
+        $config                     = $transaction->getQueryConfig();
+
+        try
+        {
+            $request                = new \PaynetEasy\PaynetEasyApi\Transport\Request
+            ([
+                'login'             => $config->getLogin(),
+                'client_orderid'    => $orderId,
+            ]);
+            $request
+                ->setApiMethod('status')
+                ->setEndPoint($config->getEndPoint())
+                ->setEndPointGroup($config->getEndPointGroup())
+                ->setGatewayUrl($config->getGatewayUrl())
+                ->setSignature(sha1($config->getLogin().$orderId.$config->getSigningKey()));
+
+            $response               = $this->createPaymentProcessor()->makeRequest($request);
+        }
+        catch (\Exception $exception)
+        {
+            $this->integration->error($orderId.': The sale was not looked up by the order number ('.get_class($exception).')');
+            return;
+        }
+
+        $field                      = function ($name) use ($response)
+        {
+            return $response !== null && isset($response[$name]) && is_scalar($response[$name]) ? trim((string) $response[$name]) : '';
+        };
+        $paynetId                   = $field('paynet-order-id');
+
+        if($field('type') !== 'status-response' || $field('merchant-order-id') !== $orderId || !preg_match('/^[1-9][0-9]{0,18}$/', $paynetId))
+        {
+            if($field('merchant-order-id') === $orderId && !($field('status') === 'error' && $field('error-message') === 'ORDER_NOT_FOUND'))
+            {
+                // Only the code of the answer goes to the log
+                $this->integration->error($orderId.': The sale was not found by the order number: '
+                    .(preg_match('/^[a-z-]{1,20}$/', $field('status')) ? $field('status') : '?').' '
+                    .(preg_match('/^[A-Z_]{1,64}$/', $field('error-message')) ? $field('error-message') : ''));
+            }
+            return;
+        }
+
+        if($this->integration->findTransactionByPaynetId($paynetId) !== null)
+        {
+            return;
+        }
+
+        // The same order number may belong to another shop on the endpoint or to an old database:
+        // only the sale of the amount and currency the transaction sent, created around its time,
+        // is taken (the gateway gives the time with its zone)
+        $terms                      = $integration->getSaleTerms($transaction);
+        $created                    = strtotime($field('transaction-date'));
+
+        if(!is_array($terms) || strtolower($field('transaction-type')) !== 'sale'
+           || !is_numeric($field('amount'))
+           || (int) round((float) $field('amount') * 100) !== (int) round((float) $terms['amount'] * 100)
+           || strtoupper($field('currency')) !== strtoupper((string) $terms['currency'])
+           || !$created || $created < $since - 600 || $created > $since + 3600)
+        {
+            $this->integration->error($orderId.": The payment {$paynetId} found by the order number is not the sale of transaction "
+                .$transaction->getTransactionId().' (operation, amount, currency or time), not attached');
+            return;
+        }
+
+        $transaction->setPayment(new Payment(['client_id' => $orderId, 'paynet_id' => $paynetId]));
+        $this->integration->saveTransaction($transaction);
+        $this->integration->debug($orderId.": Paynet id {$paynetId} found by the order number is attached to transaction {$transaction->getTransactionId()}");
+
+        if(method_exists($integration, 'onLostSaleFound'))
+        {
+            // The id is saved: a failed order note does not undo it
+            try
+            {
+                $integration->onLostSaleFound($transaction);
+            }
+            catch (\Exception $exception)
+            {
+                $this->integration->error($orderId.': The order note about the found sale was not added ('.get_class($exception).')');
+            }
+        }
     }
 
     /**

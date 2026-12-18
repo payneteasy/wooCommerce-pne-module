@@ -1795,6 +1795,45 @@ class WCIntegration                 implements IntegrationInterface
     }
 
     /**
+     * Amount and currency the sale of the transaction was sent with, NULL when not known
+     *
+     * @param Transaction $transaction
+     *
+     * @return array|null  ['amount' => string, 'currency' => string]
+     */
+    public function getSaleTerms(Transaction $transaction)
+    {
+        $order                      = empty($transaction->getOrderId()) || $transaction->getTransactionId() === null
+                                    ? null : wc_get_order($transaction->getOrderId());
+        $sale                       = $order ? $order->get_meta('_paynet_sale_'.$transaction->getTransactionId()) : null;
+
+        return is_array($sale) && isset($sale['amount'], $sale['currency']) && is_numeric($sale['amount'])
+            && is_string($sale['currency']) && $sale['currency'] !== ''
+            ? ['amount' => (string) $sale['amount'], 'currency' => $sale['currency']] : null;
+    }
+
+    /**
+     * A direct sale without an answer was found in the gateway by the order number
+     *
+     * @param Transaction $transaction
+     */
+    public function onLostSaleFound(Transaction $transaction)
+    {
+        $order                      = empty($transaction->getOrderId()) ? null : wc_get_order($transaction->getOrderId());
+
+        if(empty($order))
+        {
+            return;
+        }
+
+        $order->add_order_note
+        (
+            __('The card payment whose request got no answer was found in the PaynetEasy gateway and attached to the order.', 'paynet-easy-gateway')
+            . ' (paynet id = '.$transaction->getPayment()->getPaynetId().', transaction_id = '.$transaction->getTransactionId().')'
+        );
+    }
+
+    /**
      * Refund total of the gateway status answer in cents, NULL when the answer does not carry it
      *
      * @param Response|array $response

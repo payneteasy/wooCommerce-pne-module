@@ -97,6 +97,24 @@ get_header();
 
           var $progress               = jQuery('#payneteasy-progress');
 
+          // The page asks for the result a limited number of times (about 10 minutes),
+          // then only the "Update" button asks again
+          var maxReloads              = 20;
+          var address                 = location.href.split('#')[0];
+          var found                   = /[?&]pne_reload=(\d+)/.exec(address);
+          var reloads                 = found ? parseInt(found[1], 10) : 0;
+
+          if(reloads >= maxReloads) {
+              // No more automatic requests: the customer asks with the "Update" button
+              jQuery('#payneteasy-text').text(<?=json_encode(__('The payment result is not known yet. Press "Update" to check it again; please do not pay for the order again.', 'paynet-easy-gateway'), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT)?>);
+              jQuery('.payneteasy-progress').removeClass('animate').hide();
+              return;
+          }
+
+          var next                    = found
+                                      ? address.replace(/([?&]pne_reload=)\d+/, '$1' + (reloads + 1))
+                                      : address + (address.indexOf('?') < 0 ? '?' : '&') + 'pne_reload=' + (reloads + 1);
+
           var current                 = 0;
           var wait                    = 30;
           var timerId                 = setInterval(function() {
@@ -108,7 +126,7 @@ get_header();
 
               if(current >= wait) {
                   clearInterval(timerId);
-                  location.reload();
+                  location.replace(next);
               }
 
           }, 1000);
@@ -120,7 +138,7 @@ get_header();
   <div class="payneteasy-container">
 
     <h1><?=esc_html__('Progress Title', 'paynet-easy-gateway')?></h1>
-    <p><?=esc_html($payneteasy_text)?></p>
+    <p id="payneteasy-text"><?=esc_html($payneteasy_text)?></p>
 
 <?php if($payneteasy_wait): ?>
     <form action="#" method="post">

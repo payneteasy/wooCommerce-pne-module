@@ -25,6 +25,10 @@ class WCIntegration                 implements IntegrationInterface
     const DATABASE_TABLE            = 'payneteasy_transactions';
     const TRANSACTION_ID            = 'payneteasy_transaction_id';
 
+    /** Progress page parameters: the transaction it follows and its signature */
+    const PROGRESS_TRANSACTION      = 'pne_tx';
+    const PROGRESS_SIGNATURE        = 'pne_sig';
+
     /** How many times the result of a refund is asked right after the request */
     const REFUND_STATUS_RETRIES     = 5;
 
@@ -47,6 +51,12 @@ class WCIntegration                 implements IntegrationInterface
 
     /** Order meta: a chargeback of the payment is recorded in the order */
     const CHARGEBACK_META           = '_paynet_chargeback';
+
+    /** Order meta prefix (+ transaction id): sales of the order number that do not match a sale without an answer */
+    const UNMATCHED_SALE_META       = '_paynet_unmatched_sale_';
+
+    /** Order meta prefix (+ transaction id): unmatched sales the merchant note was written for */
+    const UNMATCHED_NOTED_META      = '_paynet_unmatched_noted_';
 
     /** @var bool A refund request of the shop is being processed */
     protected $refund_by_shop       = false;
@@ -344,8 +354,17 @@ class WCIntegration                 implements IntegrationInterface
      */
     public function processPayment()
     {
-        // restore transaction id
-        $transaction_id             = WC()->session ? WC()->session->get(self::TRANSACTION_ID) : null;
+        // The transaction named by the signed reference of the progress page URL; the
+        // session of the browser only when the URL names none
+        $reference                  = $this->requestedProgressTransaction();
+
+        if($reference === false)
+        {
+            return null;
+        }
+
+        $transaction_id             = $reference !== null ? $reference
+                                    : (WC()->session ? WC()->session->get(self::TRANSACTION_ID) : null);
         
         // The progress page belongs to a payment started at checkout: without it
         // nothing is done (an anonymous request must not create transactions)
@@ -540,11 +559,11 @@ class WCIntegration                 implements IntegrationInterface
         }
         catch (\Exception $exception)
         {
-            // The status request that confirms the notification got no answer:
-            // not processed, the gateway repeats the callback
+            // The status request that confirms the notification got no answer or an error
+            // answer, or the confirmed payment id was not saved: not processed, the gateway
+            // repeats the callback. Such exceptions come only after the signature is checked
             if($exception instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException
-               && ($exception->getPrevious() instanceof \PaynetEasy\PaynetEasyApi\Exception\RequestException
-                   || $exception->getPrevious() instanceof \PaynetEasy\PaynetEasyApi\Exception\ResponseException))
+               && $exception->getPrevious() !== null)
             {
                 $this->error($exception->getMessage());
                 status_header(503);
@@ -604,14 +623,16 @@ class WCIntegration                 implements IntegrationInterface
                 return -2;
             }
 
+            // A request without the gateway signature or about an unknown payment: anyone
+            // can send it, it is not an error of the shop
             if($transaction === null || empty($transaction->getOrderId()))
             {
-                $this->error($exception->getMessage());
+                $this->notice($exception->getMessage());
                 return -500;
             }
-    
+
             $order                      = wc_get_order($transaction->getOrderId());
-            
+
             if(empty($order))
             {
                 return -501;
@@ -1540,15 +1561,52 @@ class WCIntegration                 implements IntegrationInterface
         // Complete the order once: the customer return and the callback both get here
         if($order->is_paid())
         {
-            // Paid by another attempt: this approved payment is one too many
-            if((string) $order->get_transaction_id() !== '' && (string) $order->get_transaction_id() !== (string) $transaction_id)
+            // Paid by another attempt, by another payment method or marked as paid by hand
+            // (no transaction id): this approved payment is one too many
+            if((string) $order->get_transaction_id() !== (string) $transaction_id
+               || (string) $order->get_payment_method() !== (string) $this->plugin_id)
             {
-                $order->add_order_note
-                (
-                    __('Payment approved', 'paynet-easy-gateway')
-                    . " (transaction_id = $transaction_id, paynet id = $paynet_id), "
-                    . __('but the order is already paid by another payment: check the PaynetEasy account and refund this payment there', 'paynet-easy-gateway')
-                );
+                // One note per payment: the customer return and the callback both get here
+                $payment_key        = substr(preg_replace('/[^0-9]/', '', (string) $paynet_id), 0, 20);
+                $meta_key           = '_paynet_extra_payment_'.($payment_key !== '' ? $payment_key : 't'.$transaction_id);
+
+                if(!$order->get_meta($meta_key))
+                {
+                    // Paid by another known payment or another payment method: this one is extra
+                    // (an empty payment method says nothing: the cautious note below)
+                    if((string) $order->get_transaction_id() !== ''
+                       || ((string) $order->get_payment_method() !== ''
+                           && (string) $order->get_payment_method() !== (string) $this->plugin_id))
+                    {
+                        $note_id    = $order->add_order_note
+                        (
+                            __('Payment approved', 'paynet-easy-gateway')
+                            . " (transaction_id = $transaction_id, paynet id = $paynet_id), "
+                            . __('but the order is already paid by another payment: check the PaynetEasy account and refund this payment there', 'paynet-easy-gateway')
+                        );
+                    }
+                    else
+                    {
+                        // Marked as paid without a payment id: it may have been paid by this payment
+                        $note_id    = $order->add_order_note
+                        (
+                            sprintf
+                            (
+                                /* Translators: %s is the payment id of the gateway */
+                                __('The payment gateway approved payment %s, but the order is already marked as paid without a payment id. Check whether the order was paid by this payment or by another one; refund this payment only if it is a duplicate.', 'paynet-easy-gateway'),
+                                $paynet_id
+                            )
+                            . " (transaction_id = $transaction_id)"
+                        );
+                    }
+
+                    // Marked only when the note is stored: otherwise the next handling tries again
+                    if(!empty($note_id))
+                    {
+                        $order->update_meta_data($meta_key, 1);
+                        $order->save();
+                    }
+                }
             }
 
             return;
@@ -1696,7 +1754,40 @@ class WCIntegration                 implements IntegrationInterface
             return;
         }
 
+        // The sale request did not leave or the gateway refused it without creating
+        // a payment: this is not a decline, the order status is not changed
+        if(!$transaction->isReversal() && $this->payment_strategy->isNotStarted())
+        {
+            $this->onNotStarted($transaction, $exception);
+            return;
+        }
+
         $this->onError($transaction);
+    }
+
+    /**
+     * A sale that was not started: a private note for the merchant only
+     *
+     * @param Transaction $transaction
+     * @param \Exception  $exception
+     */
+    protected function onNotStarted(Transaction $transaction, \Exception $exception)
+    {
+        $order                      = empty($transaction->getOrderId()) ? null : wc_get_order($transaction->getOrderId());
+
+        if(empty($order))
+        {
+            return;
+        }
+
+        $transaction_id             = $transaction->getTransactionId();
+
+        $order->add_order_note
+        (
+            __('The payment was not started: the request was not sent to the payment gateway or the gateway refused it. Order status not changed.', 'paynet-easy-gateway')
+            . ($transaction_id !== null ? " (transaction_id = $transaction_id)" : '')
+            . "\n" . self::safeErrorText($exception)
+        );
     }
     
     /**
@@ -1800,12 +1891,13 @@ class WCIntegration                 implements IntegrationInterface
      * @param Transaction $transaction
      *
      * @return array|null  ['amount' => string, 'currency' => string]
+     *
+     * @throws \Exception  The order could not be read
      */
     public function getSaleTerms(Transaction $transaction)
     {
-        $order                      = empty($transaction->getOrderId()) || $transaction->getTransactionId() === null
-                                    ? null : wc_get_order($transaction->getOrderId());
-        $sale                       = $order ? $order->get_meta('_paynet_sale_'.$transaction->getTransactionId()) : null;
+        $order                      = self::loadAttemptOrder($transaction);
+        $sale                       = $order->get_meta('_paynet_sale_'.$transaction->getTransactionId());
 
         return is_array($sale) && isset($sale['amount'], $sale['currency']) && is_numeric($sale['amount'])
             && is_string($sale['currency']) && $sale['currency'] !== ''
@@ -1831,6 +1923,344 @@ class WCIntegration                 implements IntegrationInterface
             __('The card payment whose request got no answer was found in the PaynetEasy gateway and attached to the order.', 'paynet-easy-gateway')
             . ' (paynet id = '.$transaction->getPayment()->getPaynetId().', transaction_id = '.$transaction->getTransactionId().')'
         );
+    }
+
+    /**
+     * Order meta of a sale without an answer: the paynet ids of the sales of this order number
+     * that the gateway has and that do not match the sale sent
+     *
+     * @param Transaction $transaction
+     *
+     * @return string
+     */
+    protected static function unmatchedLostSaleKey(Transaction $transaction)
+    {
+        return self::UNMATCHED_SALE_META.$transaction->getTransactionId();
+    }
+
+    /**
+     * TRUE if the gateway has a sale of the order number of this sale without an answer
+     * that does not match it: the attempt is left to the merchant and is not closed by
+     * the time limit
+     *
+     * @param Transaction $transaction
+     *
+     * @return bool
+     */
+    public function hasUnmatchedLostSale(Transaction $transaction)
+    {
+        return !empty(self::loadAttemptOrder($transaction)->get_meta(self::unmatchedLostSaleKey($transaction)));
+    }
+
+    /**
+     * The gateway has a sale of the order number of a sale without an answer that does not
+     * match it (another amount, currency, operation or time): it is not attached, the attempt
+     * keeps waiting and the merchant gets one note per found payment
+     *
+     * @param Transaction $transaction
+     * @param string      $paynet_id
+     * @param array       $reasons      What did not match
+     *
+     * @throws \Exception  The order could not be read or the hold was not stored
+     */
+    public function onUnmatchedLostSale(Transaction $transaction, $paynet_id, array $reasons)
+    {
+        $order                      = self::loadAttemptOrder($transaction);
+        $key                        = self::unmatchedLostSaleKey($transaction);
+        $known                      = self::metaList($order->get_meta($key));
+        $paynet_id                  = (string) $paynet_id;
+
+        // The hold is stored first and on its own: it keeps the attempt open even if the note fails
+        if(!in_array($paynet_id, $known, true))
+        {
+            $known[]                = $paynet_id;
+            $order->update_meta_data($key, $known);
+            $order->save();
+
+            // The hold counts only when it is read back from the order
+            $stored                 = wc_get_order($order->get_id());
+
+            if(!$stored || !in_array($paynet_id, self::metaList($stored->get_meta($key)), true))
+            {
+                throw new \Exception("The hold of the unmatched payment {$paynet_id} was not stored");
+            }
+        }
+
+        // The note is marked as written only when WooCommerce stored it: until then each
+        // lookup tries it again
+        // A failed note does not undo the hold: it is tried again at the next handling
+        try
+        {
+            $noted_key              = self::UNMATCHED_NOTED_META.$transaction->getTransactionId();
+            $noted                  = self::metaList($order->get_meta($noted_key));
+
+            if(in_array($paynet_id, $noted, true))
+            {
+                return;
+            }
+
+            $note_id                = $order->add_order_note
+            (
+                __('The PaynetEasy gateway has a payment with the number of this order that could not be attached to the card payment whose request got no answer. The order is not paid again until you check it.', 'paynet-easy-gateway')
+                . ' (paynet id = '.$paynet_id.', transaction_id = '.$transaction->getTransactionId()
+                . ', '.__('reason', 'paynet-easy-gateway').': '.implode(', ', array_map('strval', $reasons)).')'
+            );
+
+            if(empty($note_id))
+            {
+                $this->error($transaction->getOrderId().": The note about the unmatched payment {$paynet_id} was not added, it is tried again");
+                return;
+            }
+
+            $noted[]                = $paynet_id;
+            $order->update_meta_data($noted_key, $noted);
+            $order->save();
+        }
+        catch (\Throwable $exception)
+        {
+            $this->error($transaction->getOrderId().": The note about the unmatched payment {$paynet_id} failed (".get_class($exception).'), it is tried again');
+        }
+    }
+
+    /**
+     * The gateway reports an approved reversal or chargeback of a payment with the number of
+     * this order that the shop does not know: one merchant note, the order is not changed
+     *
+     * @param string|int $order_id
+     * @param string     $paynet_id
+     * @param string     $type       reversal or chargeback
+     *
+     * @throws \Exception  The note was not written: the notification has to come again
+     */
+    public function onUnattachedReversal($order_id, $paynet_id, $type)
+    {
+        $order                      = wc_get_order($order_id);
+
+        if(!$order instanceof \WC_Order)
+        {
+            throw new \Exception('The order '.$order_id.' could not be read');
+        }
+
+        $marker                     = '_paynet_unattached_'.($type === Transaction::CHARGEBACK ? 'chargeback' : 'reversal').'_'
+                                    .substr(preg_replace('/[^0-9]/', '', (string) $paynet_id), 0, 20);
+
+        if($order->get_meta($marker))
+        {
+            return;
+        }
+
+        $note_id                    = $order->add_order_note
+        (
+            ($type === Transaction::CHARGEBACK ? __('Payment chargeback', 'paynet-easy-gateway') : __('Payment reversal', 'paynet-easy-gateway'))
+            . ': '
+            . __('the PaynetEasy gateway reports it for a payment with the number of this order that is not attached to the order. Order status not changed: check the payment in the PaynetEasy account.', 'paynet-easy-gateway')
+            . ' (paynet id = '.$paynet_id.')'
+        );
+
+        if(empty($note_id))
+        {
+            throw new \Exception('The note about the '.$type.' of payment '.$paynet_id.' was not added');
+        }
+
+        // Marked only when the note is stored
+        $order->update_meta_data($marker, 1);
+        $order->save();
+    }
+
+    /**
+     * TRUE if the paynet id is recorded as a sale of the order number that does not match
+     * this sale without an answer
+     *
+     * @param Transaction $transaction
+     * @param string      $paynet_id
+     *
+     * @return bool
+     */
+    public function isUnmatchedLostSale(Transaction $transaction, $paynet_id)
+    {
+        return in_array((string) $paynet_id, self::metaList(self::loadAttemptOrder($transaction)->get_meta(self::unmatchedLostSaleKey($transaction))), true);
+    }
+
+    /**
+     * The order of a stored sale attempt
+     *
+     * @param Transaction $transaction
+     *
+     * @return \WC_Order
+     *
+     * @throws \Exception  The order could not be read: nothing about the attempt is known
+     */
+    protected static function loadAttemptOrder(Transaction $transaction)
+    {
+        $order                      = empty($transaction->getOrderId()) || $transaction->getTransactionId() === null
+                                    ? null : wc_get_order($transaction->getOrderId());
+
+        if(!$order instanceof \WC_Order)
+        {
+            throw new \Exception('The order of transaction '.$transaction->getTransactionId().' could not be read');
+        }
+
+        return $order;
+    }
+
+    /**
+     * Direct sale attempts of the order without an answer: waiting ones and ones closed after
+     * the time limit, newest first
+     *
+     * @param string|int $order_id
+     *
+     * @return Transaction[]
+     *
+     * @throws \Exception  The attempts could not be read
+     */
+    public function findSaleAttemptsWithoutAnswer($order_id)
+    {
+        $attempts                   = [];
+
+        foreach($this->findInlineSalesWithoutId($order_id) as $row)
+        {
+            $transaction            = $this->initTransaction(new Transaction($this), $row);
+
+            if($transaction->getState() === Transaction::STATE_PROCESSING
+               || ($transaction->getState() === Transaction::STATE_DONE && $transaction->isError()
+                   && in_array(PaymentStrategy::UNKNOWN_RESULT_EXPIRED, (array) $transaction->getErrors(), true)))
+            {
+                $attempts[]         = $transaction;
+            }
+        }
+
+        return $attempts;
+    }
+
+    /**
+     * The newest direct sale attempt of the order that may have been charged and has no
+     * answer: one that waits for its result, or one held because the gateway has a sale
+     * of the order number that does not match it
+     *
+     * @param string|int $order_id
+     *
+     * @return Transaction|null
+     *
+     * @throws \Exception  The attempts could not be read
+     */
+    public function findUnresolvedSaleAttempt($order_id)
+    {
+        $order                      = null;
+
+        foreach($this->findInlineSalesWithoutId($order_id) as $row)
+        {
+            if($row['state'] === Transaction::STATE_PROCESSING)
+            {
+                return $this->initTransaction(new Transaction($this), $row);
+            }
+
+            if($order === null)
+            {
+                $order              = wc_get_order($order_id);
+
+                if(!$order)
+                {
+                    return null;
+                }
+            }
+
+            if(!empty(self::metaList($order->get_meta(self::UNMATCHED_SALE_META.$row['transaction_id']))))
+            {
+                return $this->initTransaction(new Transaction($this), $row);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Rows of the direct sales of the order without the gateway id, newest first
+     *
+     * @param string|int $order_id
+     *
+     * @return array
+     *
+     * @throws \Exception  The rows could not be read
+     */
+    protected function findInlineSalesWithoutId($order_id)
+    {
+        global $wpdb;
+
+        $rows                       = $wpdb->get_results($wpdb->prepare
+        (
+            "SELECT * FROM {$this->table} WHERE order_id = %d AND transaction_type = 'sale' AND integration_method = 'inline'"
+            ." AND paynet_order_id = 0 AND state IN ('processing', 'done') ORDER BY transaction_id DESC LIMIT 50",
+            (int) $order_id
+        ), ARRAY_A);
+
+        if(!is_array($rows) || $wpdb->last_error !== '')
+        {
+            throw new \Exception('The payment attempts of the order could not be read');
+        }
+
+        return $rows;
+    }
+
+    /**
+     * A list of ids stored in order meta
+     *
+     * @param mixed $value
+     *
+     * @return string[]
+     */
+    protected static function metaList($value)
+    {
+        return is_array($value) ? array_values(array_map('strval', array_filter($value, 'is_scalar'))) : [];
+    }
+
+    /**
+     * Removes a direct sale attempt whose request certainly did not leave
+     * (only a row still without the gateway id)
+     *
+     * @param Transaction $transaction
+     *
+     * @return bool  TRUE if the row is removed
+     */
+    public function removeTransaction(Transaction $transaction)
+    {
+        global $wpdb;
+
+        $transaction_id             = $transaction->getTransactionId();
+
+        if($transaction_id === null || !preg_match('/^[1-9][0-9]{0,18}$/', (string) $transaction_id))
+        {
+            return false;
+        }
+
+        $removed                    = $wpdb->delete($this->table,
+        [
+            'transaction_id'        => (string) $transaction_id,
+            'transaction_type'      => Transaction::SALE,
+            'paynet_order_id'       => 0,
+        ]);
+
+        if(empty($removed))
+        {
+            return false;
+        }
+
+        // The row is gone: a meta left behind is not used by anything else
+        try
+        {
+            $order                  = empty($transaction->getOrderId()) ? null : wc_get_order($transaction->getOrderId());
+
+            if($order)
+            {
+                $order->delete_meta_data('_paynet_sale_'.$transaction_id);
+                $order->save();
+            }
+        }
+        catch (\Throwable $exception)
+        {
+            $this->error($transaction->getOrderId().": The sale meta of removed transaction {$transaction_id} is not removed: ".$exception->getMessage());
+        }
+
+        return true;
     }
 
     /**
@@ -2331,7 +2761,7 @@ class WCIntegration                 implements IntegrationInterface
 
     public function notice($message)
     {
-        return $this->logger->notice($message);
+        return $this->logger->notice(self::maskLogText($message));
     }
     
     public function debug($message)
@@ -2689,9 +3119,10 @@ class WCIntegration                 implements IntegrationInterface
     /**
      * @param   string      $transaction_id
      * @param   array       $ex_params
+     * @param   array|null  $reference      A prepared progressReference(), NULL to make it here
      * @return  string
      */
-    public function getProcessPageUrl($transaction_id, array $ex_params = [])
+    public function getProcessPageUrl($transaction_id, array $ex_params = [], ?array $reference = null)
     {
         $ex_params[PAYNET_EASY_PAGE]    = 1;
         // time
@@ -2700,10 +3131,109 @@ class WCIntegration                 implements IntegrationInterface
         $ex_params                      = array_merge
         (
             $ex_params,
-            $this->payment_strategy->getPaymentUrlParameter(PaymentStrategy::ACTION_STATUS)
+            $this->payment_strategy->getPaymentUrlParameter(PaymentStrategy::ACTION_STATUS),
+            // The page follows this transaction, not whatever the session holds
+            $reference !== null ? $reference : $this->progressReference($transaction_id)
         );
         
         return add_query_arg($ex_params, home_url('/'));
+    }
+
+    /**
+     * Signature of the progress page reference: bound to the transaction and to the key
+     * of its order, which only the customer of the order (and the shop) knows
+     *
+     * @param string $transaction_id
+     * @param string $order_key
+     *
+     * @return string
+     */
+    protected static function progressSignature($transaction_id, $order_key)
+    {
+        return hash_hmac('sha256', 'payneteasy-progress|'.$transaction_id.'|'.$order_key, wp_salt('auth'));
+    }
+
+    /**
+     * Signed reference of the progress page to the transaction, empty when it cannot be made
+     *
+     * @param mixed $transaction_id
+     *
+     * @return array
+     */
+    public function progressReference($transaction_id)
+    {
+        $transaction_id             = is_scalar($transaction_id) ? trim((string) $transaction_id) : '';
+
+        if(!preg_match('/^[1-9][0-9]{0,18}$/', $transaction_id))
+        {
+            return [];
+        }
+
+        try
+        {
+            $transaction            = $this->findTransactionById($transaction_id);
+            $order                  = empty($transaction->getOrderId()) ? null : wc_get_order($transaction->getOrderId());
+            $order_key              = $order ? (string) $order->get_order_key() : '';
+        }
+        catch (\Throwable $exception)
+        {
+            return [];
+        }
+
+        if($order_key === '')
+        {
+            return [];
+        }
+
+        return
+        [
+            self::PROGRESS_TRANSACTION  => $transaction_id,
+            self::PROGRESS_SIGNATURE    => self::progressSignature($transaction_id, $order_key),
+        ];
+    }
+
+    /**
+     * The transaction named by the progress page URL
+     *
+     * @return string|null|false  The transaction id; NULL when the URL names none; FALSE when the reference is not valid
+     */
+    protected function requestedProgressTransaction()
+    {
+        $request                    = self::requestData();
+
+        if(!isset($request[self::PROGRESS_TRANSACTION]) && !isset($request[self::PROGRESS_SIGNATURE]))
+        {
+            return null;
+        }
+
+        $transaction_id             = isset($request[self::PROGRESS_TRANSACTION]) && is_scalar($request[self::PROGRESS_TRANSACTION])
+                                    ? trim((string) $request[self::PROGRESS_TRANSACTION]) : '';
+        $signature                  = isset($request[self::PROGRESS_SIGNATURE]) && is_scalar($request[self::PROGRESS_SIGNATURE])
+                                    ? strtolower(trim((string) $request[self::PROGRESS_SIGNATURE])) : '';
+
+        if(!preg_match('/^[1-9][0-9]{0,18}$/', $transaction_id) || !preg_match('/^[0-9a-f]{64}$/', $signature))
+        {
+            return false;
+        }
+
+        try
+        {
+            $transaction            = $this->findTransactionById($transaction_id);
+            $order                  = empty($transaction->getOrderId()) ? null : wc_get_order($transaction->getOrderId());
+            $order_key              = $order ? (string) $order->get_order_key() : '';
+        }
+        catch (\Exception $exception)
+        {
+            return false;
+        }
+
+        if($order_key === '' || $transaction->isReversal()
+           || !hash_equals(self::progressSignature($transaction_id, $order_key), $signature))
+        {
+            return false;
+        }
+
+        return $transaction_id;
     }
     
     public function isSandboxMode()

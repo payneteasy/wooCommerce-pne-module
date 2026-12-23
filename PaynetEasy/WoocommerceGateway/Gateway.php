@@ -294,6 +294,26 @@ class Gateway                       extends     \WC_Payment_Gateway
             $transaction        = $this->wc_integration->processRedirect();
             $redirect           = $this->define_redirect_for_transaction($transaction);
 
+            // The gateway returned the customer while the payment is still processing:
+            // the progress page waits for the result instead of the order received page
+            if($transaction->isProcessing() && $transaction->getState() !== Transaction::STATE_DONE
+               && $transaction->getTransactionId() !== null)
+            {
+                // The progress page URL names this transaction with a signed reference:
+                // the session of the browser (if any) is not changed
+                $reference      = $this->wc_integration->progressReference($transaction->getTransactionId());
+
+                if(!empty($reference))
+                {
+                    $redirect   = $this->wc_integration->getProcessPageUrl($transaction->getTransactionId(), [], $reference);
+                }
+                else
+                {
+                    // No reference: the order received page with the neutral text
+                    $this->add_customer_notice(WCIntegration::TEXT_PROCESSING, 'notice');
+                }
+            }
+
             if($transaction->getState() === Transaction::STATE_DONE && ($transaction->isDeclined() || $transaction->isError()))
             {
                 $this->add_customer_notice(WCIntegration::TEXT_DECLINED);

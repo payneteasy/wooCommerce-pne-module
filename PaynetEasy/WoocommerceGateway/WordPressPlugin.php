@@ -126,6 +126,92 @@ class WordPressPlugin
     public function define_woocommerce_hooks()
     {
         $this->wp_add_filter('woocommerce_payment_gateways', [$this, 'on_payment_gateways']);
+        $this->wp_add_filter('woocommerce_cancel_unpaid_order', [$this, 'on_cancel_unpaid_order'], 10, 2);
+    }
+
+    /**
+     * WooCommerce cancels unpaid orders after the hold stock time. An order is kept when
+     * a payment of this module may have been charged or may still be made:
+     * - a direct card sale without an answer (its result is not known, the merchant decides);
+     * - a sale the lookup by the order number found unmatched (left to the merchant);
+     * - an attempt younger than the hold stock time (at least 1 hour).
+     * An older payment form that is still open is not kept: an abandoned form would block
+     * the order for ever. A late approval of a cancelled order gets a merchant note.
+     *
+     * @param bool  $cancel
+     * @param mixed $order
+     *
+     * @return bool
+     */
+    public function on_cancel_unpaid_order($cancel, $order = null)
+    {
+        if(!$cancel || !is_object($order) || !method_exists($order, 'get_id'))
+        {
+            return $cancel;
+        }
+
+        global $wpdb;
+
+        $suppress                   = null;
+        $rows                       = null;
+        $checked                    = false;
+
+        try
+        {
+            $order_id               = (int) $order->get_id();
+
+            if($order_id <= 0)
+            {
+                return $cancel;
+            }
+
+            $suppress               = $wpdb->suppress_errors(true);
+            $table                  = self::get_table();
+            $rows                   = $wpdb->get_results($wpdb->prepare
+            (
+                "SELECT transaction_id, integration_method, paynet_order_id, state, date_create FROM `$table`"
+                ." WHERE order_id = %d AND transaction_type = 'sale' AND state IN ('new', 'processing')",
+                $order_id
+            ), ARRAY_A);
+            $checked                = $wpdb->last_error === '' && is_array($rows);
+        }
+        catch (\Throwable $exception)
+        {
+            $checked                = false;
+        }
+        finally
+        {
+            if($suppress !== null)
+            {
+                $wpdb->suppress_errors($suppress);
+            }
+        }
+
+        // The check failed: only an order paid with this module is kept
+        if(!$checked)
+        {
+            return method_exists($order, 'get_payment_method') && (string) $order->get_payment_method() === 'payneteasy' ? false : $cancel;
+        }
+
+        $hold_minutes               = (int) get_option('woocommerce_hold_stock_minutes');
+        $young_seconds              = max(HOUR_IN_SECONDS, $hold_minutes * 60);
+
+        foreach($rows as $row)
+        {
+            // Stored in the time zone of PHP, as the module writes and reads it
+            $created                = empty($row['date_create']) ? false : strtotime($row['date_create']);
+            $without_answer         = $row['integration_method'] === 'inline' && $row['state'] === 'processing'
+                                      && (string) $row['paynet_order_id'] === '0';
+
+            if($without_answer
+               || ($created !== false && $created > 0 && time() - $created < $young_seconds)
+               || (method_exists($order, 'get_meta') && $order->get_meta(WCIntegration::UNMATCHED_SALE_META.$row['transaction_id'])))
+            {
+                return false;
+            }
+        }
+
+        return $cancel;
     }
 
     public function on_payment_gateways($gateways)

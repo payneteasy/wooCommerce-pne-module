@@ -243,6 +243,17 @@ class Gateway                       extends     \WC_Payment_Gateway
         return $this->wc_integration->processPayment();
     }
 
+    /**
+     * TRUE if the last handle_progress() did not ask the gateway because the window of the
+     * order was taken
+     *
+     * @return bool
+     */
+    public function is_order_window_taken()
+    {
+        return $this->wc_integration->isOrderWindowTaken();
+    }
+
     public function define_redirect_for_transaction(Transaction $transaction)
     {
         $transaction_id             = $transaction->getTransactionId();
@@ -291,6 +302,28 @@ class Gateway                       extends     \WC_Payment_Gateway
     {
         try
         {
+            // The kind of the request is found before the order is read or locked
+            $kind               = $this->wc_integration->classifyReturn();
+
+            // The customer of the order (a valid return token or the session of the browser)
+            // goes to the progress page of the order: it asks the gateway for the result.
+            // Anyone else gets the same answer for any order number: no lock, no gateway
+            // request, no database write
+            if($kind !== WCIntegration::REQUEST_GATEWAY)
+            {
+                return $this->redirect_to_result($kind === WCIntegration::REQUEST_OWNER
+                    ? $this->wc_integration->ownerResultUrl($this->wc_integration->returnOrderId()) : null,
+                    'Customer return without the gateway signature or the return token, not processed');
+            }
+
+            // The same signed return is processed at most once per window (it has its own
+            // window, not the one of the customer): a repeat goes to the progress page
+            if(!$this->wc_integration->claimRequestWindow('r:'.$this->wc_integration->signedRequestControl()))
+            {
+                return $this->redirect_to_result($this->wc_integration->ownerResultUrl($this->wc_integration->returnOrderId()),
+                    'The same signed customer return was processed a moment ago, no result page of the order');
+            }
+
             $transaction        = $this->wc_integration->processRedirect();
             $redirect           = $this->define_redirect_for_transaction($transaction);
 
@@ -324,6 +357,27 @@ class Gateway                       extends     \WC_Payment_Gateway
             // The result is not known from this request (bad data, unknown transaction,
             // gateway error): the customer gets a page of the shop, not a server error.
             $this->log_failure('Customer return', $exception);
+
+            // The order of a signed return (or of its customer): its progress page shows the
+            // result and asks the gateway again; a redirect, so the browser brings its cookie
+            $owner_url          = null;
+
+            try
+            {
+                $owner_url      = $this->wc_integration->returnOrderId() !== null
+                                ? $this->wc_integration->ownerResultUrl($this->wc_integration->returnOrderId()) : null;
+            }
+            catch (\Throwable $ignored)
+            {
+                $owner_url      = null;
+            }
+
+            if($owner_url !== null)
+            {
+                wp_redirect($owner_url);
+                return 1;
+            }
+
             $this->add_customer_notice(WCIntegration::TEXT_UNKNOWN, 'notice');
             wp_safe_redirect(wc_get_page_permalink('shop'));
             return 1;
@@ -334,6 +388,31 @@ class Gateway                       extends     \WC_Payment_Gateway
             wp_redirect($redirect);
         }
 
+        return 1;
+    }
+
+    /**
+     * Answer to a customer return that is not processed here: the progress page of the order
+     * for its customer, else the shop page with the neutral text (the same for any order).
+     * Both are redirects: the browser comes back with its session cookie, which the cross-site
+     * return of the gateway does not carry.
+     *
+     * @param string|null $redirect
+     * @param string      $log_text  Debug log line when there is no page of the order
+     *
+     * @return int
+     */
+    protected function redirect_to_result($redirect, $log_text)
+    {
+        if($redirect === null)
+        {
+            $this->wc_integration->debug($log_text);
+            $this->add_customer_notice(WCIntegration::TEXT_UNKNOWN, 'notice');
+            wp_safe_redirect(wc_get_page_permalink('shop'));
+            return 1;
+        }
+
+        wp_redirect($redirect);
         return 1;
     }
 

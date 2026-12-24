@@ -455,24 +455,28 @@ class WordPressPlugin
             return $this->message_template(WCIntegration::TEXT_UNKNOWN, false);
         }
 
-        return $this->message_template(WCIntegration::TEXT_PROCESSING, true);
+        // The window of the order was taken by another request: the page asks again soon
+        return $this->message_template(WCIntegration::TEXT_PROCESSING, true,
+            $gateway->is_order_window_taken() ? 3 : 30);
     }
 
     /**
      * The progress page with one of the fixed texts for the customer
      *
      * @param string $text  One of the WCIntegration::TEXT_* constants
-     * @param bool   $wait  TRUE if the page reloads itself to ask for the result
+     * @param bool   $wait     TRUE if the page reloads itself to ask for the result
+     * @param int    $seconds  Seconds before the page reloads itself
      *
      * @return string
      */
-    protected function message_template($text, $wait)
+    protected function message_template($text, $wait, $seconds = 30)
     {
         // reset any WP posts
         unset($GLOBALS['post']);
 
         set_query_var('payneteasy_text', WCIntegration::customerText($text));
         set_query_var('payneteasy_wait', $wait ? 1 : 0);
+        set_query_var('payneteasy_wait_seconds', max(3, min(30, (int) $seconds)));
 
         if($wait)
         {

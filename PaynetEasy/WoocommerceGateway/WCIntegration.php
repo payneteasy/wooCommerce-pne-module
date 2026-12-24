@@ -29,6 +29,24 @@ class WCIntegration                 implements IntegrationInterface
     const PROGRESS_TRANSACTION      = 'pne_tx';
     const PROGRESS_SIGNATURE        = 'pne_sig';
 
+    /** Customer return URL parameters: the order and its return token */
+    const RETURN_ORDER              = 'pne_order';
+    const RETURN_TOKEN              = 'rt';
+
+    /** Kinds of a request to a result address, found before the order is read or locked */
+    const REQUEST_GATEWAY           = 'gateway';
+    const REQUEST_OWNER             = 'owner';
+    const REQUEST_OTHER             = 'other';
+
+    /**
+     * Milliseconds of the request window: the customer of an order asks the gateway at most
+     * once in it, the same signed notification or return is processed at most once in it
+     */
+    const REQUEST_WINDOW_MS         = 3000;
+
+    /** Option name prefix of the request windows (+ sha1 of the window key) */
+    const REQUEST_WINDOW_OPTION     = 'payneteasy_win_';
+
     /** How many times the result of a refund is asked right after the request */
     const REFUND_STATUS_RETRIES     = 5;
 
@@ -75,6 +93,15 @@ class WCIntegration                 implements IntegrationInterface
 
     /** @var bool The result of the last refund request is not known */
     protected $refund_unknown       = false;
+
+    /** @var string|null Order of the customer return, set by classifyReturn() for the gateway and the owner */
+    protected $return_order_id      = null;
+
+    /** @var bool The progress page did not ask the gateway: the window of the order was taken */
+    protected $order_window_taken   = false;
+
+    /** @var int|null Answer of the callback already handled in this request (the hook may be registered twice) */
+    protected static $callback_answer = null;
     
     protected $table                = '';
     
@@ -376,6 +403,15 @@ class WCIntegration                 implements IntegrationInterface
         // The transaction is read under the lock: the callback may be finishing it right now
         $transaction                = $this->findTransactionById($transaction_id);
 
+        // The customer of the order asks the gateway at most once per window for the order:
+        // within it the page shows the payment as it is, without a gateway request
+        if($transaction->getState() === Transaction::STATE_PROCESSING
+           && !$this->claimRequestWindow('o:'.$transaction->getOrderId()))
+        {
+            $this->order_window_taken = true;
+            return $transaction;
+        }
+
         try
         {
             $lock                   = $this->lockOrder($transaction->getOrderId());
@@ -487,19 +523,351 @@ class WCIntegration                 implements IntegrationInterface
         }
     }
     
+    /**
+     * The gateway fields of the current request (callback or customer return)
+     *
+     * @return CallbackResponse|null
+     */
+    protected static function requestCallback()
+    {
+        try
+        {
+            return new CallbackResponse(self::requestData());
+        }
+        catch (\Throwable $exception)
+        {
+            return null;
+        }
+    }
+
+    /**
+     * TRUE if the request carries the gateway signature for the order it names:
+     * sha1(status + orderid + client_orderid + control key), as the strategy checks it.
+     * Nothing is read from the database.
+     *
+     * @return bool
+     */
+    public function isSignedGatewayRequest()
+    {
+        $callback                   = self::requestCallback();
+        $key                        = (string) $this->getMerchantControl();
+
+        if($callback === null || $key === '')
+        {
+            return false;
+        }
+
+        $status                     = (string) $callback->getStatus();
+        $paynet_id                  = (string) $callback->getPaymentPaynetId();
+        $order_id                   = (string) $callback->getPaymentClientId();
+        $control                    = (string) $callback->getControlCode();
+
+        if($status === '' || $paynet_id === '' || $order_id === '' || $control === '')
+        {
+            return false;
+        }
+
+        return hash_equals(sha1($status.$paynet_id.$order_id.$key), $control);
+    }
+
+    /**
+     * Control code of the current request in lower case (the key of its request window)
+     *
+     * @return string
+     */
+    public function signedRequestControl()
+    {
+        $callback                   = self::requestCallback();
+
+        return $callback === null ? '' : strtolower((string) $callback->getControlCode());
+    }
+
+    /**
+     * Return token of the order: the first 32 hex digits of HMAC-SHA256("return:" + order id)
+     * with the control key. Nothing is stored; a new control key makes old tokens invalid.
+     *
+     * @param string|int $order_id
+     *
+     * @return string  Empty when there is no order id or no control key
+     */
+    public function returnToken($order_id)
+    {
+        $order_id                   = is_scalar($order_id) ? trim((string) $order_id) : '';
+        $key                        = (string) $this->getMerchantControl();
+
+        if($order_id === '' || $key === '')
+        {
+            return '';
+        }
+
+        return substr(hash_hmac('sha256', 'return:'.$order_id, $key), 0, 32);
+    }
+
+    /**
+     * Finds the kind of a customer return before the order is read or locked: a return signed
+     * by the gateway; the customer of the order (a valid return token in the URL, or the session
+     * of the browser shows the order); anyone else. For the first two the order is kept for
+     * returnOrderId().
+     *
+     * @return string  One of REQUEST_*
+     */
+    public function classifyReturn()
+    {
+        $this->return_order_id      = null;
+
+        if($this->isSignedGatewayRequest())
+        {
+            $this->return_order_id  = (string) self::requestCallback()->getPaymentClientId();
+
+            return self::REQUEST_GATEWAY;
+        }
+
+        // The return URL made by this version names the order and carries its token
+        $order_id                   = isset($_GET[self::RETURN_ORDER]) && is_scalar($_GET[self::RETURN_ORDER])
+                                    ? trim((string) $_GET[self::RETURN_ORDER]) : '';
+        $token                      = isset($_GET[self::RETURN_TOKEN]) && is_scalar($_GET[self::RETURN_TOKEN])
+                                    ? strtolower(trim((string) $_GET[self::RETURN_TOKEN])) : '';
+
+        if(preg_match('/^[1-9][0-9]{0,18}$/', $order_id) && preg_match('/^[0-9a-f]{32}$/', $token)
+           && hash_equals($this->returnToken($order_id), $token))
+        {
+            $this->return_order_id  = $order_id;
+
+            return self::REQUEST_OWNER;
+        }
+
+        // Orders started before the return token: the order of the session of the browser
+        $callback                   = self::requestCallback();
+        $order_id                   = $callback === null ? '' : trim((string) $callback->getPaymentClientId());
+
+        if(preg_match('/^[1-9][0-9]{0,18}$/', $order_id) && $this->isOrderOfSession($order_id))
+        {
+            $this->return_order_id  = $order_id;
+
+            return self::REQUEST_OWNER;
+        }
+
+        return self::REQUEST_OTHER;
+    }
+
+    /**
+     * Order of the customer return found by classifyReturn()
+     *
+     * @return string|null
+     */
+    public function returnOrderId()
+    {
+        return $this->return_order_id;
+    }
+
+    /**
+     * TRUE if the session of the browser belongs to the customer of the order: the payment
+     * started in this session is of the order, or the logged in user is its customer
+     *
+     * @param string $order_id
+     *
+     * @return bool
+     */
+    protected function isOrderOfSession($order_id)
+    {
+        try
+        {
+            $transaction_id         = function_exists('WC') && WC()->session ? WC()->session->get(self::TRANSACTION_ID) : null;
+
+            if(!empty($transaction_id))
+            {
+                $transaction        = $this->findTransactionById($transaction_id);
+
+                if((string) $transaction->getOrderId() === (string) $order_id)
+                {
+                    return true;
+                }
+            }
+
+            $user_id                = (int) get_current_user_id();
+
+            if($user_id > 0)
+            {
+                $order              = wc_get_order($order_id);
+
+                return $order && (int) $order->get_customer_id() === $user_id;
+            }
+        }
+        catch (\Throwable $exception)
+        {
+            return false;
+        }
+
+        return false;
+    }
+
+    /**
+     * The progress page of the newest sale of the order for its customer: the page asks the
+     * gateway for the result itself (at most once per window) and leads to the order page
+     *
+     * @param string|null $order_id
+     *
+     * @return string|null  NULL when the order has no sale of this plugin
+     */
+    public function ownerResultUrl($order_id)
+    {
+        $order_id                   = is_scalar($order_id) ? trim((string) $order_id) : '';
+
+        if(!preg_match('/^[1-9][0-9]{0,18}$/', $order_id))
+        {
+            return null;
+        }
+
+        try
+        {
+            $transaction            = $this->findTransactionByOrderId($order_id, [
+                'transaction_type'  => Transaction::SALE,
+                // A sale that was not sent is never shown: the progress page would send it
+                'state'             => [Transaction::STATE_PROCESSING, Transaction::STATE_DONE],
+            ]);
+
+            if($transaction === null || $transaction->getTransactionId() === null)
+            {
+                return null;
+            }
+
+            $reference              = $this->progressReference($transaction->getTransactionId());
+
+            return empty($reference) ? null : $this->getProcessPageUrl($transaction->getTransactionId(), [], $reference);
+        }
+        catch (\Throwable $exception)
+        {
+            return null;
+        }
+    }
+
+    /**
+     * Takes the request window of a key (an order for its customer, a signed notification or
+     * return): FALSE when the key was taken less than REQUEST_WINDOW_MS ago. The window is a row
+     * of the options table, changed by single statements (no named lock). When the table cannot
+     * be used the request is not limited.
+     *
+     * @param string $key
+     *
+     * @return bool
+     */
+    public function claimRequestWindow($key)
+    {
+        global $wpdb;
+
+        $name                       = self::REQUEST_WINDOW_OPTION.sha1($this->table.'|'.$key);
+        $now                        = (int) floor(microtime(true) * 1000);
+        $suppressed                 = $wpdb->suppress_errors(true);
+
+        try
+        {
+            // An expired window (or one from a clock that went back) is taken by the update
+            $updated                = $wpdb->query($wpdb->prepare(
+                "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s"
+                ." AND (CAST(option_value AS UNSIGNED) <= %d OR CAST(option_value AS UNSIGNED) > %d)",
+                (string) $now, $name, $now - self::REQUEST_WINDOW_MS, $now));
+
+            if($updated === false || $updated > 0)
+            {
+                return true;
+            }
+
+            // No window yet: the insert takes it; a window taken by another request stays
+            $inserted               = $wpdb->query($wpdb->prepare(
+                "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+                $name, (string) $now));
+
+            if($inserted === false)
+            {
+                return true;
+            }
+
+            if($inserted > 0)
+            {
+                // Old windows are removed now and then
+                if(mt_rand(1, 100) === 1)
+                {
+                    $wpdb->query($wpdb->prepare(
+                        "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND CAST(option_value AS UNSIGNED) < %d",
+                        $wpdb->esc_like(self::REQUEST_WINDOW_OPTION).'%', $now - 3600000));
+                }
+
+                return true;
+            }
+
+            return false;
+        }
+        catch (\Throwable $exception)
+        {
+            return true;
+        }
+        finally
+        {
+            $wpdb->suppress_errors($suppressed);
+        }
+    }
+
+    /**
+     * TRUE if the last processPayment() did not ask the gateway because the window of the
+     * order was taken: the progress page asks again soon
+     *
+     * @return bool
+     */
+    public function isOrderWindowTaken()
+    {
+        return $this->order_window_taken;
+    }
+
+    /**
+     * Handles the gateway notification once per request: when the hook is registered twice
+     * (two gateway objects), the second call returns the first answer and changes nothing
+     * (the HTTP status of the first one stays)
+     *
+     * @return int
+     */
     public function processCallback()
     {
-        $this->notice('Detect callback link using');
-
-        // Only a gateway notification is processed here
-        if($this->payment_strategy->getPaymentParameter() !== PaymentStrategy::ACTION_CALLBACK)
+        if(self::$callback_answer !== null)
         {
-            $this->notice('Callback without a valid action');
+            return self::$callback_answer;
+        }
+
+        // An exception leaves the answer to the caller: it is kept as its answer (-500)
+        self::$callback_answer      = -500;
+        self::$callback_answer      = $this->handleCallback();
+
+        return self::$callback_answer;
+    }
+
+    /**
+     * @return int
+     */
+    protected function handleCallback()
+    {
+        $this->debug('Detect callback link using');
+
+        // Only a notification signed by the gateway is processed. Any other request gets the
+        // same answer for any order number before the order is read: no lock, no gateway
+        // request, no database write
+        if($this->payment_strategy->getPaymentParameter() !== PaymentStrategy::ACTION_CALLBACK
+           || !$this->isSignedGatewayRequest())
+        {
+            $this->debug('Callback without the gateway signature, not processed');
+            status_header(400);
             return -3;
         }
 
+        // The same notification is processed at most once per window: a repeat comes later
+        if(!$this->claimRequestWindow('n:'.$this->signedRequestControl()))
+        {
+            $this->debug('The same callback was processed a moment ago, the gateway repeats it');
+            status_header(503);
+            header('Retry-After: '.(int) ceil(self::REQUEST_WINDOW_MS / 1000));
+            return -8;
+        }
+
         $this->payment_strategy->acceptGatewayActions();
-        
+
         try
         {
             $lock                   = $this->lockOrder($this->defineRequestOrderId());
@@ -655,12 +1023,19 @@ class WCIntegration                 implements IntegrationInterface
      */
     public function processRedirect()
     {
-        $this->notice('Detect redirect link using');
+        $this->debug('Detect redirect link using');
 
         // Only a customer return from the gateway is processed here
         if($this->payment_strategy->getPaymentParameter() !== PaymentStrategy::ACTION_REDIRECT)
         {
             throw new \Exception('Redirect without a valid action');
+        }
+
+        // Only a return signed by the gateway is processed here (see classifyReturn()):
+        // the order is never locked for a request without the signature
+        if(!$this->isSignedGatewayRequest())
+        {
+            throw new \Exception('Redirect without the gateway signature');
         }
 
         $this->payment_strategy->acceptGatewayActions();
@@ -984,7 +1359,7 @@ class WCIntegration                 implements IntegrationInterface
         $transaction->setIntegrationMethod($this->defineIntegrationMethod($order_id));
         $transaction->setOrderId($order_id);
     
-        $transaction->setQueryConfig($this->getQueryConfig());
+        $transaction->setQueryConfig($this->getQueryConfig($order_id));
         
         if($is_define_data)
         {
@@ -1004,7 +1379,7 @@ class WCIntegration                 implements IntegrationInterface
      */
     protected function initTransaction(Transaction $transaction, array $result)
     {
-        $transaction->setQueryConfig($this->getQueryConfig());
+        $transaction->setQueryConfig($this->getQueryConfig($result['order_id'] ?? null));
         
         $transaction->setTransactionId($result['transaction_id'] ?? null);
         $transaction->setOrderId($result['order_id'] ?? null);
@@ -2023,6 +2398,55 @@ class WCIntegration                 implements IntegrationInterface
     }
 
     /**
+     * The status answer that should confirm a signed callback is an approved operation after
+     * the payment (cancel, void, refund, chargeback) of the payment of the transaction: it is
+     * not a payment. One merchant note per payment, operation and status; the order is not changed
+     *
+     * @param string|int $order_id
+     * @param string     $paynet_id
+     * @param string     $type       The operation of the status answer
+     * @param string     $status     The status of the status answer
+     *
+     * @throws \Exception  The note was not written: the notification has to come again
+     */
+    public function onNonPaymentApproval($order_id, $paynet_id, $type, $status)
+    {
+        $order                      = wc_get_order($order_id);
+
+        if(!$order instanceof \WC_Order)
+        {
+            throw new \Exception('The order '.$order_id.' could not be read');
+        }
+
+        $type                       = substr(preg_replace('/[^a-z]/', '', strtolower((string) $type)), 0, 20);
+        $status                     = substr(preg_replace('/[^a-z]/', '', strtolower((string) $status)), 0, 20);
+
+        // One note per payment, operation and status
+        $marker                     = '_paynet_nonpayment_'.substr(preg_replace('/[^0-9]/', '', (string) $paynet_id), 0, 20).'_'.$type.'_'.$status;
+
+        if($order->get_meta($marker))
+        {
+            return;
+        }
+
+        $note_id                    = $order->add_order_note
+        (
+            /* Translators: %1$s is the operation (cancel, void, reversal, return, chargeback), %2$s is its status */
+            sprintf(__('Callback not applied: the PaynetEasy gateway reports the operation "%1$s" with the status "%2$s" for this payment, it is not a payment. Order status not changed: check the payment in the PaynetEasy account.', 'paynet-easy-gateway'), $type, $status)
+            . ' (paynet id = '.$paynet_id.')'
+        );
+
+        if(empty($note_id))
+        {
+            throw new \Exception('The note about the '.$type.' of payment '.$paynet_id.' was not added');
+        }
+
+        // Marked only when the note is stored
+        $order->update_meta_data($marker, 1);
+        $order->save();
+    }
+
+    /**
      * The gateway reports an approved reversal or chargeback of a payment with the number of
      * this order that the shop does not know: one merchant note, the order is not changed
      *
@@ -2992,9 +3416,11 @@ class WCIntegration                 implements IntegrationInterface
     }
     
     /**
+     * @param string|int|null $order_id  The order of the transaction: its customer return URL carries the return token
+     *
      * @return QueryConfig
      */
-    public function getQueryConfig()
+    public function getQueryConfig($order_id = null)
     {
         /**
          * Merchant account endpoint, issued on connection
@@ -3015,7 +3441,7 @@ class WCIntegration                 implements IntegrationInterface
                 /**
                  * URL the customer is redirected to after the request
                  */
-                'redirect_url'          => $this->getRedirectUrl(),
+                'redirect_url'          => $this->getRedirectUrl($order_id),
                 /**
                  * URL the customer is redirected to after the request
                  */
@@ -3090,9 +3516,25 @@ class WCIntegration                 implements IntegrationInterface
         return $result ?? $this->settings['merchant_control'];
     }
     
-    public function getRedirectUrl()
+    /**
+     * Customer return URL. With the order it names the order and carries its return token:
+     * the return of the customer is recognized without the session cookie and without the
+     * gateway signature.
+     *
+     * @param string|int|null $order_id
+     *
+     * @return string
+     */
+    public function getRedirectUrl($order_id = null)
     {
         $params                     = ['wc-api' => $this->plugin_id.'_redirect', 't' => time()];
+        $token                      = $this->returnToken($order_id);
+
+        if($token !== '')
+        {
+            $params[self::RETURN_ORDER] = trim((string) $order_id);
+            $params[self::RETURN_TOKEN] = $token;
+        }
         
         $params                     = array_merge
         (

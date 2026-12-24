@@ -6,6 +6,7 @@ use PaynetEasy\PaynetEasyApi\Exception\PaynetException;
 use PaynetEasy\PaynetEasyApi\Exception\RequestException;
 use PaynetEasy\PaynetEasyApi\Exception\ResponseException;
 use PaynetEasy\PaynetEasyApi\Exception\ValidationException;
+use PaynetEasy\PaynetEasyApi\Exception\StatusNotConfirmedException;
 use PaynetEasy\PaynetEasyApi\Exception\PaynetIdUndefined;
 use PaynetEasy\PaynetEasyApi\Exception\TransactionHasWrongState;
 use PaynetEasy\PaynetEasyApi\Exception\TransactionNotFoundByPaynetId;
@@ -1291,7 +1292,57 @@ class PaymentStrategy
         if($this->action === self::ACTION_CALLBACK)
         {
             $this->integration->debug($this->orderId.": Detect callback for transaction {$this->transaction->getTransactionId()}");
-            $this->response     = $this->processVerifiedCallback($paymentProcessor, false);
+
+            // The client keeps the status answer that confirms the callback: the library does
+            // not pass it on when it refuses it
+            $client             = null;
+
+            try
+            {
+                $client         = new TrackedGatewayClient();
+                $paymentProcessor->setGatewayClient($client);
+            }
+            catch (\Throwable $error)
+            {
+                $client         = null;
+            }
+
+            try
+            {
+                $this->response = $this->processVerifiedCallback($paymentProcessor, false);
+            }
+            catch (\Exception $exception)
+            {
+                $type           = $this->nonPaymentApprovalType($exception, $client);
+
+                if($type === null || !method_exists($this->integration, 'onNonPaymentApproval'))
+                {
+                    throw $exception;
+                }
+
+                // The gateway confirms an approved operation after the payment (a cancel, void,
+                // refund or chargeback): it is never a payment. The merchant gets one note, the
+                // order and the transaction are not changed, the callback needs no repeat
+                $paynetId       = (string) $this->transaction->getPayment()->getPaynetId();
+
+                try
+                {
+                    $this->integration->onNonPaymentApproval($this->transaction->getOrderId(), $paynetId, $type, 'approved');
+                }
+                catch (\Exception $noteException)
+                {
+                    // The note was not written: the callback has to come again
+                    throw new ValidationException('The note about the '.$type.' was not added: '.$noteException->getMessage(), 0, $noteException);
+                }
+
+                $this->integration->debug($this->orderId.": The status answer for the callback of transaction {$this->transaction->getTransactionId()}"
+                    ." is an approved {$type}, not a payment: order not changed");
+
+                $this->transaction->setStatus(Transaction::STATUS_PROCESSING);
+                $this->response = $this->transaction->getResponse();
+                $this->isFinished = true;
+                return;
+            }
         }
         elseif ($this->action === self::ACTION_REDIRECT)
         {
@@ -1350,6 +1401,59 @@ class PaymentStrategy
         }
     }
     
+    /**
+     * The operation of the status answer when the library refused to confirm a signed callback
+     * only because the gateway answered with an approved operation after the payment (a cancel,
+     * void, refund or chargeback) of this very payment and order. NULL for any other failure
+     * (no answer, an answer that is not final or names another payment): those stay temporary.
+     *
+     * @param \Exception               $exception
+     * @param TrackedGatewayClient|null $client     The client of the status request
+     *
+     * @return string|null
+     */
+    protected function nonPaymentApprovalType(\Exception $exception, $client)
+    {
+        if(!$exception instanceof StatusNotConfirmedException
+           || $exception->getReason() !== StatusNotConfirmedException::REASON_MISMATCH
+           || $exception->getGatewayStatus() !== 'approved'
+           || !$client instanceof TrackedGatewayClient
+           || $this->transaction === null
+           || $this->transaction->getPayment() === null)
+        {
+            return null;
+        }
+
+        // Only the operation (and the money of it) differs from a payment approval
+        $failed                     = $exception->getFailedFields();
+
+        if(!in_array('transaction-type', $failed, true)
+           || array_diff($failed, ['transaction-type', 'amount', 'currency']) !== [])
+        {
+            return null;
+        }
+
+        $response                   = $client->getLastResponse();
+        $field                      = function ($name) use ($response)
+        {
+            return $response !== null && isset($response[$name]) && is_scalar($response[$name]) ? trim((string) $response[$name]) : '';
+        };
+
+        $type                       = strtolower($field('transaction-type'));
+
+        if(!$response instanceof Response
+           || $response->getStatus() !== 'approved'
+           || $field('paynet-order-id') === ''
+           || $field('paynet-order-id') !== (string) $this->transaction->getPayment()->getPaynetId()
+           || $field('merchant-order-id') !== (string) $this->transaction->getOrderId()
+           || !in_array($type, ['cancel', 'void', Transaction::REVERSAL, 'return', Transaction::CHARGEBACK], true))
+        {
+            return null;
+        }
+
+        return $type;
+    }
+
     /**
      * TRUE if the callback, signed by the gateway, approves the sale of the current
      * transaction that was closed as declined or failed

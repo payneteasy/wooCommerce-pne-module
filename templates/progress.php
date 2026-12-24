@@ -5,6 +5,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 $payneteasy_text                    = (string) get_query_var('payneteasy_text');
 $payneteasy_wait                    = !empty(get_query_var('payneteasy_wait'));
+$payneteasy_wait_seconds            = max(3, min(30, (int) get_query_var('payneteasy_wait_seconds', 30)));
 
 get_header();
 ?>
@@ -116,7 +117,7 @@ get_header();
                                       : address + (address.indexOf('?') < 0 ? '?' : '&') + 'pne_reload=' + (reloads + 1);
 
           var current                 = 0;
-          var wait                    = 30;
+          var wait                    = <?=(int) $payneteasy_wait_seconds?>;
           var timerId                 = setInterval(function() {
 
               current++;

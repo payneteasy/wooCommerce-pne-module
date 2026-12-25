@@ -56,6 +56,13 @@ class WCIntegration                 implements IntegrationInterface
     const LOCK_TIMEOUT              = 70;
 
     /**
+     * Seconds the gateway callback, the signed customer return and the progress page
+     * wait for the per-order lock: below a 60 s proxy timeout, so a busy order gets
+     * the plugin's own answer, not a proxy error
+     */
+    const LOCK_WAIT_SHORT           = 25;
+
+    /**
      * Texts shown to the customer
      */
     const TEXT_NOT_STARTED          = 'not_started';
@@ -414,7 +421,7 @@ class WCIntegration                 implements IntegrationInterface
 
         try
         {
-            $lock                   = $this->lockOrder($transaction->getOrderId());
+            $lock                   = $this->lockOrder($transaction->getOrderId(), self::LOCK_WAIT_SHORT);
         }
         catch (\Exception $exception)
         {
@@ -485,12 +492,13 @@ class WCIntegration                 implements IntegrationInterface
      * of one order are processed one after another.
      *
      * @param string|int|null $order_id
+     * @param int             $wait      Seconds to wait for the lock
      *
      * @return string|null  Lock name for unlockOrder(), NULL when there is nothing to lock
      *
      * @throws \Exception  The lock was not obtained in time
      */
-    protected function lockOrder($order_id)
+    protected function lockOrder($order_id, $wait = self::LOCK_TIMEOUT)
     {
         global $wpdb;
 
@@ -502,7 +510,7 @@ class WCIntegration                 implements IntegrationInterface
         // Lock names are server-wide and limited to 64 characters
         $lock                       = 'pne_'.md5(DB_NAME.$this->table.'|'.$order_id);
 
-        if((string) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, %d)', $lock, self::LOCK_TIMEOUT)) !== '1')
+        if((string) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, %d)', $lock, max(1, (int) $wait))) !== '1')
         {
             throw new \Exception('The order is being processed by another request, try again later');
         }
@@ -870,7 +878,7 @@ class WCIntegration                 implements IntegrationInterface
 
         try
         {
-            $lock                   = $this->lockOrder($this->defineRequestOrderId());
+            $lock                   = $this->lockOrder($this->defineRequestOrderId(), self::LOCK_WAIT_SHORT);
         }
         catch (\Exception $exception)
         {
@@ -1041,7 +1049,7 @@ class WCIntegration                 implements IntegrationInterface
         $this->payment_strategy->acceptGatewayActions();
 
         // Not obtained in time: the exception goes to the caller, the result is not known from this request
-        $lock                       = $this->lockOrder($this->defineRequestOrderId());
+        $lock                       = $this->lockOrder($this->defineRequestOrderId(), self::LOCK_WAIT_SHORT);
 
         try
         {
